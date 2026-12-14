@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Settings2 } from 'lucide-react';
 import { ConnectionView } from './components/ConnectionView';
 import { HistoryView } from './components/HistoryView';
@@ -9,7 +9,6 @@ import { SessionSetupView } from './components/SessionSetupView';
 import { TopView } from './components/TopView';
 import {
   applyQueryGasUrlOnStartup,
-  clearEditSessionDraft,
   clearGasUrlFromAddressBar,
   clearNewSessionDraft,
   deleteSessionApi,
@@ -17,6 +16,8 @@ import {
   getNewSessionDraft,
   getSavedGasUrl,
   getStorageMode,
+  matchesStoredSession,
+  readQueryGasUrl,
   saveNewSessionDraft,
   savePlayersApi,
   saveSessionApi,
@@ -31,6 +32,7 @@ import {
   DEFAULT_RULE_CONFIG,
   DailyRecord,
   GameDetail,
+  InitialDataPayload,
   Player,
   RuleConfig,
   SessionDraft,
@@ -59,71 +61,99 @@ export default function App() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [queryNotice, setQueryNotice] = useState<string | null>(null);
 
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  const [retryAfterMutation, setRetryAfterMutation] = useState<'top' | 'history' | null>(null);
+  const committedDraftIds = useRef(new Set<string>());
+
+  const applyData = useCallback((data: InitialDataPayload) => {
+    setPlayers(data.players);
+    setSessions(data.sessions);
+    setDailyRecords(data.daily_records);
+    setGameDetails(data.game_details);
+    setRules(parseSettingsRowsToRuleConfig(data.settings));
+  }, []);
+
   const loadData = useCallback(
-    async (mode: StorageMode, url: string, restoreDraftOnLoad: boolean) => {
+    async (mode: StorageMode, url: string, restoreDraftOnLoad: boolean, destination: 'top' | 'history' = 'top') => {
       setLoading(true);
       setBootError(null);
       try {
-        const data = await fetchInitialData(mode, url);
-        setPlayers(data.players);
-        setSessions(data.sessions);
-        setDailyRecords(data.daily_records);
-        setGameDetails(data.game_details);
-        setRules(parseSettingsRowsToRuleConfig(data.settings));
-
+        applyData(await fetchInitialData(mode, url));
+        setRetryAfterMutation(null);
         if (restoreDraftOnLoad) {
-          clearEditSessionDraft();
-          const newDraft = getNewSessionDraft();
-          if (newDraft) {
-            setActiveDraft(newDraft);
-            setView('scoreboard');
-            return;
+          setActiveDraft(null);
+          try {
+            const newDraft = getNewSessionDraft(mode, url);
+            if (newDraft && !committedDraftIds.current.has(newDraft.session_id)) {
+              setActiveDraft(newDraft);
+              setView('scoreboard');
+              return;
+            }
+          } catch (err) {
+            setStorageNotice((notice) => notice ?? (
+              err instanceof Error ? err.message : '未確定の対局を復元できませんでした。'
+            ));
           }
         }
-        setView('top');
+        setView(destination);
       } catch (err) {
-        setBootError(
-          err instanceof Error
-            ? err.message
-            : '初期データの読み込みに失敗しました。'
-        );
+        const message = err instanceof Error ? err.message : '初期データの読み込みに失敗しました。';
+        if (!restoreDraftOnLoad) setView(destination);
+        setBootError(message);
       } finally {
         setLoading(false);
       }
     },
-    []
+    [applyData]
   );
 
-  useEffect(() => {
-    const queryResult = applyQueryGasUrlOnStartup();
-    if (queryResult.error) {
-      setQueryNotice(queryResult.error);
+  const startup = useCallback(() => {
+    let storageFailed = false;
+    function readStartupValue<T>(read: () => T, fallback: T): T {
+      try {
+        return read();
+      } catch {
+        storageFailed = true;
+        return fallback;
+      }
     }
-    const mode = getStorageMode();
-    const savedUrl = getSavedGasUrl();
-    setModeState(mode);
-    setGasUrlState(savedUrl);
 
-    if (!mode || (mode === 'gas' && !savedUrl)) {
+    const query = readQueryGasUrl();
+    readStartupValue(applyQueryGasUrlOnStartup, null);
+    const savedMode = readStartupValue(getStorageMode, null);
+    const savedUrl = readStartupValue(getSavedGasUrl, '');
+    const mode = query.url ? 'gas' : savedMode ?? (savedUrl ? 'gas' : null);
+    const url = query.url ?? savedUrl;
+    setQueryNotice(query.error ?? null);
+    setStorageNotice(storageFailed ? 'ブラウザの保存設定にアクセスできませんでした。ブラウザの設定を確認して再試行してください。' : null);
+    setModeState(mode);
+    setGasUrlState(url);
+
+    if (!mode || (mode === 'gas' && !url)) {
+      setBootError(null);
       setLoading(false);
       setView('connection');
       return;
     }
 
-    void loadData(mode, savedUrl, true);
+    void loadData(mode, url, true);
   }, [loadData]);
+
+  useEffect(() => {
+    startup();
+  }, [startup]);
 
   const handleSaveGasConnection = async (nextUrl: string) => {
     const prevUrl = getSavedGasUrl();
     if (prevUrl !== nextUrl) {
       clearNewSessionDraft();
-      clearEditSessionDraft();
       setActiveDraft(null);
     }
     setSavedGasUrl(nextUrl);
     setGasUrlState(nextUrl);
     setModeState('gas');
     setQueryNotice(null);
+    setStorageNotice(null);
     syncGasUrlToAddressBar(nextUrl);
     await loadData('gas', nextUrl, true);
   };
@@ -132,6 +162,7 @@ export default function App() {
     setStorageMode('local');
     setModeState('local');
     setQueryNotice(null);
+    setStorageNotice(null);
     clearGasUrlFromAddressBar();
     await loadData('local', '', true);
   };
@@ -153,16 +184,25 @@ export default function App() {
   };
 
   const handleStartSession = (draft: SessionDraft) => {
-    saveNewSessionDraft(draft);
+    if (!storageMode) return;
+    saveNewSessionDraft(draft, storageMode, gasUrl);
     setActiveDraft(draft);
     setView('scoreboard');
   };
 
   const handleUpdateDraft = (nextDraft: SessionDraft) => {
-    setActiveDraft(nextDraft);
+    if (!storageMode) throw new Error('保存先が設定されていません。');
     if (nextDraft.mode === 'new') {
-      saveNewSessionDraft(nextDraft);
+      saveNewSessionDraft(nextDraft, storageMode, gasUrl);
     }
+    setActiveDraft(nextDraft);
+  };
+
+  const refreshAfterMutation = (mode: StorageMode, destination: 'top' | 'history') => {
+    setActiveDraft(null);
+    setView(destination);
+    setRetryAfterMutation(destination);
+    return loadData(mode, gasUrl, false, destination);
   };
 
   const handleFinalizeSession = async (draft: SessionDraft) => {
@@ -170,24 +210,30 @@ export default function App() {
     const payload = buildSessionSavePayload(draft, players);
     if (draft.mode === 'edit') {
       await updateSessionApi(storageMode, gasUrl, payload);
-      clearEditSessionDraft();
     } else {
-      await saveSessionApi(storageMode, gasUrl, payload);
-      clearNewSessionDraft();
+      const result = await saveSessionApi(storageMode, gasUrl, payload);
+      if (result.skipped) {
+        const data = await fetchInitialData(storageMode, gasUrl);
+        if (!matchesStoredSession(data, payload)) {
+          throw new Error('同じ対局IDの保存済みデータが不完全か、送信内容と一致しません。未確定の対局は保持されました。');
+        }
+        applyData(data);
+        setActiveDraft(null);
+        setView('top');
+      }
+      committedDraftIds.current.add(draft.session_id);
+      try {
+        clearNewSessionDraft();
+      } catch {
+        setStorageNotice('対局は保存されましたが、ブラウザの一時バックアップを削除できませんでした。');
+      }
+      if (result.skipped) return;
     }
-    const refreshed = await fetchInitialData(storageMode, gasUrl);
-    setPlayers(refreshed.players);
-    setSessions(refreshed.sessions);
-    setDailyRecords(refreshed.daily_records);
-    setGameDetails(refreshed.game_details);
-    setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
-    setActiveDraft(null);
-    setView(draft.mode === 'edit' ? 'history' : 'top');
+    await refreshAfterMutation(storageMode, draft.mode === 'edit' ? 'history' : 'top');
   };
 
   const handleDiscardDraft = () => {
     if (activeDraft?.mode === 'edit') {
-      clearEditSessionDraft();
       setActiveDraft(null);
       setView('history');
     } else {
@@ -219,15 +265,10 @@ export default function App() {
   const handleDeleteHistorySession = async (sessionId: string) => {
     if (!storageMode) return;
     await deleteSessionApi(storageMode, gasUrl, sessionId);
-    clearEditSessionDraft();
-    const refreshed = await fetchInitialData(storageMode, gasUrl);
-    setPlayers(refreshed.players);
-    setSessions(refreshed.sessions);
-    setDailyRecords(refreshed.daily_records);
-    setGameDetails(refreshed.game_details);
-    setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
-    setActiveDraft(null);
-    setView('history');
+    setSessions((rows) => rows.filter((row) => row.session_id !== sessionId));
+    setDailyRecords((rows) => rows.filter((row) => row.session_id !== sessionId));
+    setGameDetails((rows) => rows.filter((row) => row.session_id !== sessionId));
+    await refreshAfterMutation(storageMode, 'history');
   };
 
   const activePlayerCount = useMemo(
@@ -296,6 +337,15 @@ export default function App() {
           </div>
         )}
 
+        {storageNotice && (
+          <div role="alert" className="surface-card p-3 text-sm">
+            {storageNotice}
+            {!storageMode && !loading && (
+              <button type="button" className="btn btn-ghost" onClick={startup}>再試行</button>
+            )}
+          </div>
+        )}
+
         {loading ? (
           <div className="surface-card p-10 text-center flex flex-col items-center justify-center gap-3 my-auto">
             <RefreshCw
@@ -316,7 +366,7 @@ export default function App() {
               className="text-lg font-bold"
               style={{ color: 'var(--color-danger)' }}
             >
-              データの読み込みに失敗しました
+              {retryAfterMutation ? '変更は保存されましたが、再読込に失敗しました' : 'データの読み込みに失敗しました'}
             </h2>
             <p
               className="mt-2 text-sm leading-relaxed"
@@ -329,7 +379,10 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => void loadData(storageMode, gasUrl, true)}
+                  onClick={() => {
+                    if (retryAfterMutation) void loadData(storageMode, gasUrl, false, retryAfterMutation);
+                    else startup();
+                  }}
                 >
                   <RefreshCw size={16} />
                   <span>再試行</span>

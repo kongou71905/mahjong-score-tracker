@@ -113,6 +113,11 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     setSaving(true);
     try {
       await onUseLocalMode();
+    } catch {
+      setTestResult({
+        ok: false,
+        message: 'ブラウザに保存できませんでした。ブラウザの保存設定を確認して再試行してください。',
+      });
     } finally {
       setSaving(false);
     }
@@ -227,6 +232,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
               type="button"
               className="btn btn-ghost ml-auto"
               onClick={onBack}
+              disabled={saving}
             >
               戻る
             </button>

@@ -32,6 +32,12 @@ Google Apps Script（GAS）を設定・Webアプリとして公開（デプロ�
 (2) 下の「===== ここからコピー =====」〜「===== ここまでコピー =====」
     の間のコードをすべてコピーし、「コード.gs」に貼り付けます。
 
+    書き込みには Google Sheets API の一括更新を使用します。
+    Apps Script エディタ左側の「サービス」の「＋」から
+    「Google Sheets API」（識別子: Sheets）を追加してください。
+    標準の Google Cloud プロジェクトを使用している場合は、
+    Cloud Console でも Google Sheets API を有効にしてください。
+
 ===== ここからコピー =====
 const API_VERSION = '1.1';
 
@@ -190,16 +196,60 @@ function toBoolean_(val) {
   return val === true || String(val).trim().toUpperCase() === 'TRUE';
 }
 
-function appendRowsFormatted_(sheet, rows, textColIndexes1Based) {
-  if (!rows || rows.length === 0) return;
-  const startRow = sheet.getLastRow() + 1;
-  const numRows = rows.length;
-  const numCols = rows[0].length;
-  for (let i = 0; i < textColIndexes1Based.length; i++) {
-    const col = textColIndexes1Based[i];
-    sheet.getRange(startRow, col, numRows, 1).setNumberFormat('@');
+function queueRowsFormatted_(requests, sheet, startRow, rows, textCols, oldRowCount) {
+  const numRows = Math.max(rows.length, oldRowCount || 0);
+  if (numRows === 0) return;
+  const endRow = startRow - 1 + numRows;
+  const sheetId = sheet.getSheetId();
+  const extraRows = endRow - sheet.getMaxRows();
+  if (extraRows > 0) {
+    requests.push({
+      appendDimension: { sheetId, dimension: 'ROWS', length: extraRows },
+    });
   }
-  sheet.getRange(startRow, 1, numRows, numCols).setValues(rows);
+  const numCols = rows[0].length;
+  requests.push({
+    updateCells: {
+      range: {
+        sheetId,
+        startRowIndex: startRow - 1,
+        endRowIndex: endRow,
+        startColumnIndex: 0,
+        endColumnIndex: numCols,
+      },
+      rows: rows.map((row) => ({
+        values: row.map((value) => ({
+          userEnteredValue: typeof value === 'number'
+            ? { numberValue: value }
+            : typeof value === 'boolean'
+              ? { boolValue: value }
+              : { stringValue: value },
+        })),
+      })),
+      fields: 'userEnteredValue',
+    },
+  });
+  textCols.forEach((col) => {
+    requests.push({
+      repeatCell: {
+        range: {
+          sheetId,
+          startRowIndex: startRow - 1,
+          endRowIndex: startRow - 1 + rows.length,
+          startColumnIndex: col - 1,
+          endColumnIndex: col,
+        },
+        cell: { userEnteredFormat: { numberFormat: { type: 'TEXT', pattern: '@' } } },
+        fields: 'userEnteredFormat.numberFormat',
+      },
+    });
+  });
+}
+
+function applySheetWrites_(ss, requests) {
+  if (requests.length > 0) {
+    Sheets.Spreadsheets.batchUpdate({ requests }, ss.getId());
+  }
 }
 
 function parseParticipantIdsCell_(val) {
@@ -352,13 +402,10 @@ function saveSettings_(ss, incomingSettings) {
     rowMap[k].updated_at,
   ]);
 
-  const lastRow = sheet.getLastRow();
-  if (lastRow > 1) {
-    sheet.getRange(2, 1, lastRow - 1, 3).clearContent();
-  }
   if (values.length > 0) {
-    sheet.getRange(2, 1, values.length, 3).setNumberFormat('@');
-    sheet.getRange(2, 1, values.length, 3).setValues(values);
+    const requests = [];
+    queueRowsFormatted_(requests, sheet, 2, values, [1, 2, 3], sheet.getLastRow() - 1);
+    applySheetWrites_(ss, requests);
   }
 
   return orderedKeys.map((k) => rowMap[k]);
@@ -435,41 +482,37 @@ function savePlayers_(ss, incomingPlayers) {
     p.created_at,
   ]);
 
-  const lastRow = sheet.getLastRow();
-  if (lastRow > 1) {
-    sheet.getRange(2, 1, lastRow - 1, 4).clearContent();
-  }
   if (values.length > 0) {
-    sheet.getRange(2, 1, values.length, 1).setNumberFormat('@');
-    sheet.getRange(2, 2, values.length, 1).setNumberFormat('@');
-    sheet.getRange(2, 4, values.length, 1).setNumberFormat('@');
-    sheet.getRange(2, 1, values.length, 4).setValues(values);
+    const requests = [];
+    queueRowsFormatted_(requests, sheet, 2, values, [1, 2, 4], sheet.getLastRow() - 1);
+    applySheetWrites_(ss, requests);
   }
 
   return players;
 }
 
-function sessionExists_(sheet, sessionId) {
-  const rows = getDataRows_(sheet);
-  const target = String(sessionId || '');
-  return rows.some((r) => String(r[0] || '') === target);
-}
-
-function deleteRowsBySessionId_(sheet, sessionId) {
+function queueSessionDeletes_(requests, sheet, sessionId) {
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) return;
-  const target = String(sessionId || '');
   const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
   for (let i = ids.length - 1; i >= 0; i--) {
-    if (String(ids[i][0] || '') === target) {
-      sheet.deleteRow(i + 2);
+    if (String(ids[i][0] || '') === sessionId) {
+      requests.push({
+        deleteDimension: {
+          range: {
+            sheetId: sheet.getSheetId(),
+            dimension: 'ROWS',
+            startIndex: i + 1,
+            endIndex: i + 2,
+          },
+        },
+      });
     }
   }
 }
 
-function writeSessionRows_(sessionsSheet, dailySheet, detailsSheet, payload) {
+function buildSessionRows_(payload, sessionId) {
   const sessionObj = payload.session || {};
-  const sessionId = String(sessionObj.session_id || payload.session_id || '').trim();
   const dailyRecords = (payload.daily_records || []).filter(
     (r) => !(Number(r.game_count) === 0 && Number(r.chip_diff) === 0)
   );
@@ -496,7 +539,7 @@ function writeSessionRows_(sessionsSheet, dailySheet, detailsSheet, payload) {
   ];
 
   const dailyValues = dailyRecords.map((r) => [
-    String(r.session_id || ''),
+    sessionId,
     String(r.date || ''),
     String(r.player_id || ''),
     String(r.player_name || ''),
@@ -507,7 +550,7 @@ function writeSessionRows_(sessionsSheet, dailySheet, detailsSheet, payload) {
   ]);
 
   const detailValues = gameDetails.map((g) => [
-    String(g.session_id || ''),
+    sessionId,
     String(g.date || ''),
     Number(g.game_number) || 0,
     String(g.player_id || ''),
@@ -521,10 +564,22 @@ function writeSessionRows_(sessionsSheet, dailySheet, detailsSheet, payload) {
     Number(g.final_point) || 0,
   ]);
 
-  // ID・日付・参加者配列・rule_snapshot 等は文字列書式（@）で保存
-  appendRowsFormatted_(sessionsSheet, sessionValues, [1, 2, 3, 4]);
-  appendRowsFormatted_(dailySheet, dailyValues, [1, 2, 3, 4]);
-  appendRowsFormatted_(detailsSheet, detailValues, [1, 2, 4, 5, 6]);
+  return [sessionValues, dailyValues, detailValues];
+}
+
+function getSessionSheets_(ss) {
+  return [
+    getSheetOrThrow_(ss, SHEET_NAMES.SESSIONS),
+    getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS),
+    getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS),
+  ];
+}
+
+function queueSessionAppends_(requests, sheets, rows) {
+  const textCols = [[1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 4, 5, 6]];
+  sheets.forEach((sheet, i) => {
+    queueRowsFormatted_(requests, sheet, sheet.getLastRow() + 1, rows[i], textCols[i]);
+  });
 }
 
 function saveSession_(ss, payload) {
@@ -532,19 +587,26 @@ function saveSession_(ss, payload) {
   if (!sessionId) {
     throw new Error('session_id が指定されていません。');
   }
-  const sessionsSheet = getSheetOrThrow_(ss, SHEET_NAMES.SESSIONS);
-  const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
-  const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
-
-  if (
-    sessionExists_(sessionsSheet, sessionId) ||
-    sessionExists_(dailySheet, sessionId) ||
-    sessionExists_(detailsSheet, sessionId)
-  ) {
-    return true; // 重複送信時はスキップ
+  const sheets = getSessionSheets_(ss);
+  const rows = buildSessionRows_(payload, sessionId);
+  const existing = sheets.map((sheet) =>
+    getDataRows_(sheet).filter((row) => String(row[0] || '') === sessionId)
+  );
+  if (existing.some((rows) => rows.length > 0)) {
+    const matches = existing.every((storedRows, i) => {
+      if (storedRows.length !== rows[i].length) return false;
+      if (storedRows.length === 0) return true;
+      const width = rows[i][0].length;
+      const keys = (values) => values.map((row) => JSON.stringify(row.slice(0, width))).sort();
+      return JSON.stringify(keys(storedRows)) === JSON.stringify(keys(rows[i]));
+    });
+    if (matches) return true;
+    throw new Error('同じ対局IDの保存済みデータが不完全か、送信内容と一致しません。');
   }
 
-  writeSessionRows_(sessionsSheet, dailySheet, detailsSheet, payload);
+  const requests = [];
+  queueSessionAppends_(requests, sheets, rows);
+  applySheetWrites_(ss, requests);
   return false;
 }
 
@@ -553,14 +615,12 @@ function updateSession_(ss, payload) {
   if (!sessionId) {
     throw new Error('session_id が指定されていません。');
   }
-  const sessionsSheet = getSheetOrThrow_(ss, SHEET_NAMES.SESSIONS);
-  const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
-  const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
-
-  deleteRowsBySessionId_(sessionsSheet, sessionId);
-  deleteRowsBySessionId_(dailySheet, sessionId);
-  deleteRowsBySessionId_(detailsSheet, sessionId);
-  writeSessionRows_(sessionsSheet, dailySheet, detailsSheet, payload);
+  const sheets = getSessionSheets_(ss);
+  const requests = [];
+  // 元の行番号で追記を計画し、その後に既存行を後ろから削除する。
+  queueSessionAppends_(requests, sheets, buildSessionRows_(payload, sessionId));
+  sheets.forEach((sheet) => queueSessionDeletes_(requests, sheet, sessionId));
+  applySheetWrites_(ss, requests);
 }
 
 function deleteSession_(ss, sessionId) {
@@ -568,14 +628,11 @@ function deleteSession_(ss, sessionId) {
   if (!target) {
     throw new Error('session_id が指定されていません。');
   }
-  const sessionsSheet = getSheetOrThrow_(ss, SHEET_NAMES.SESSIONS);
-  const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
-  const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
-
-  deleteRowsBySessionId_(sessionsSheet, target);
-  deleteRowsBySessionId_(dailySheet, target);
-  deleteRowsBySessionId_(detailsSheet, target);
+  const requests = [];
+  getSessionSheets_(ss).forEach((sheet) => queueSessionDeletes_(requests, sheet, target));
+  applySheetWrites_(ss, requests);
 }
+
 ===== ここまでコピー =====
 
 (3) 上部の保存アイコン（または Ctrl+S / Macは Cmd+S）を押して保存します。

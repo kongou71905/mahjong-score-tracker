@@ -96,17 +96,23 @@ function normalizeRestoredDraft(raw: unknown): SessionDraft | null {
   };
 }
 
-export function getNewSessionDraft(): SessionDraft | null {
-  try {
-    const raw = localStorage.getItem(LS_DRAFT_NEW);
-    return raw ? normalizeRestoredDraft(JSON.parse(raw)) : null;
-  } catch {
-    return null;
+export function getNewSessionDraft(mode: StorageMode, gasUrl: string): SessionDraft | null {
+  const raw = localStorage.getItem(LS_DRAFT_NEW);
+  if (!raw) return null;
+  const stored = JSON.parse(raw);
+  if (stored?.storageMode !== mode || (mode === 'gas' && stored.gasUrl !== gasUrl.trim())) {
+    throw new Error('保存先が異なるか不明なため、未確定の対局を復元しませんでした。');
   }
+  const draft = normalizeRestoredDraft(stored);
+  return draft?.mode === 'new' ? draft : null;
 }
 
-export function saveNewSessionDraft(draft: SessionDraft): void {
-  localStorage.setItem(LS_DRAFT_NEW, JSON.stringify(draft));
+export function saveNewSessionDraft(draft: SessionDraft, mode: StorageMode, gasUrl: string): void {
+  localStorage.setItem(LS_DRAFT_NEW, JSON.stringify({
+    ...draft,
+    storageMode: mode,
+    gasUrl: mode === 'gas' ? gasUrl.trim() : '',
+  }));
 }
 
 export function clearNewSessionDraft(): void {
@@ -126,23 +132,23 @@ export function applyQueryGasUrlOnStartup(): {
   applied: boolean;
   error?: string;
 } {
-  const params = new URLSearchParams(window.location.search);
-  const queryGasUrl = params.get('gasUrl');
-  if (!queryGasUrl) {
-    return { applied: false };
-  }
-  const trimmed = queryGasUrl.trim();
-  const check = validateGasUrl(trimmed);
-  if (!check.valid) {
-    return { applied: false, error: check.message };
-  }
+  const { url, error } = readQueryGasUrl();
+  if (!url) return { applied: false, error };
   const prevUrl = getSavedGasUrl();
-  if (prevUrl !== trimmed) {
+  if (prevUrl !== url) {
     clearNewSessionDraft();
     clearEditSessionDraft();
   }
-  setSavedGasUrl(trimmed);
+  setSavedGasUrl(url);
   return { applied: true };
+}
+
+export function readQueryGasUrl(): { url?: string; error?: string } {
+  const raw = new URLSearchParams(window.location.search).get('gasUrl');
+  if (!raw) return {};
+  const url = raw.trim();
+  const check = validateGasUrl(url);
+  return check.valid ? { url } : { error: check.message };
 }
 
 export function buildShareLink(gasUrl: string): string {
@@ -277,8 +283,8 @@ function normalizeSessionRecords(raw: unknown): SessionRecord[] {
 
 // Local Browser Persistence Datastore (used when Google Sheets is unavailable)
 function readLocalDb(): InitialDataPayload {
+  const raw = localStorage.getItem(LS_LOCAL_DB);
   try {
-    const raw = localStorage.getItem(LS_LOCAL_DB);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<InitialDataPayload>;
       const settings =
@@ -460,6 +466,22 @@ export async function saveSessionApi(
     game_details: payload.game_details,
   });
   return { skipped: Boolean(res.skipped) };
+}
+
+export function matchesStoredSession(
+  data: InitialDataPayload,
+  payload: Parameters<typeof saveSessionApi>[2]
+): boolean {
+  const sameRows = <T extends { session_id: string }>(stored: T[], expected: T[]) => {
+    const rowKeys = (rows: T[]) => rows.map((row) =>
+      JSON.stringify(Object.entries(row).sort(([a], [b]) => a.localeCompare(b)))
+    ).sort();
+    return JSON.stringify(rowKeys(stored.filter((row) => row.session_id === payload.session_id)))
+      === JSON.stringify(rowKeys(expected));
+  };
+  return sameRows(data.sessions, [payload.session])
+    && sameRows(data.daily_records, payload.daily_records.filter((r) => r.game_count !== 0 || r.chip_diff !== 0))
+    && sameRows(data.game_details, payload.game_details);
 }
 
 export async function updateSessionApi(

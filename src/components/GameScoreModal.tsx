@@ -128,10 +128,10 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
     setError(null);
     const existingIdx = seats.findIndex((s) => s.player_id === playerId);
     if (existingIdx !== -1) {
-      // Clear that seat's player_id
+      // Clear the departing player's seat and score
       setSeats((prev) =>
         prev.map((s, idx) =>
-          idx === existingIdx ? { ...s, player_id: '' } : s
+          idx === existingIdx ? { ...s, player_id: '', scoreText: '' } : s
         )
       );
       if (flyerId === playerId) setFlyerId('');

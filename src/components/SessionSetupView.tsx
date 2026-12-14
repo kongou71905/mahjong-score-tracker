@@ -88,7 +88,11 @@ export const SessionSetupView: React.FC<SessionSetupViewProps> = ({
       chips: initialChips,
     };
 
-    onStartSession(draft);
+    try {
+      onStartSession(draft);
+    } catch {
+      setError('対局の一時バックアップを作成できませんでした。ブラウザの保存設定を確認して再試行してください。');
+    }
   };
 
   return (

@@ -59,6 +59,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
   const [confirmDeleteSessionOpen, setConfirmDeleteSessionOpen] =
     useState(false);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
+  const [pendingDraft, setPendingDraft] = useState<SessionDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const { tableScale, setTableScale, tableWrapRef } = usePinchTableScale();
 
@@ -115,15 +116,24 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
   }, [draft, useChip, chipRate]);
 
   const handleOpenNewGame = () => {
-    if (isViewMode) return;
+    if (isViewMode || pendingDraft) return;
     setEditingGameIdx(null);
     setGameModalOpen(true);
   };
 
   const handleOpenEditGame = (idx: number) => {
-    if (isViewMode) return;
+    if (isViewMode || pendingDraft) return;
     setEditingGameIdx(idx);
     setGameModalOpen(true);
+  };
+
+  const persistDraftEdit = (nextDraft: SessionDraft) => {
+    try {
+      onUpdateDraft(nextDraft);
+      setPendingDraft(null);
+    } catch {
+      setPendingDraft(nextDraft);
+    }
   };
 
   const handleSaveGame = (details: GameDetail[]) => {
@@ -143,7 +153,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
       game_number: idx + 1,
       details: g.details.map((d) => ({ ...d, game_number: idx + 1 })),
     }));
-    onUpdateDraft({
+    persistDraftEdit({
       ...draft,
       games: nextGames,
     });
@@ -159,7 +169,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
         game_number: idx + 1,
         details: g.details.map((d) => ({ ...d, game_number: idx + 1 })),
       }));
-    onUpdateDraft({
+    persistDraftEdit({
       ...draft,
       games: filtered,
     });
@@ -168,7 +178,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
   };
 
   const handleSaveChips = (nextChips: Record<string, number>) => {
-    onUpdateDraft({
+    persistDraftEdit({
       ...draft,
       chips: nextChips,
     });
@@ -176,6 +186,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
   };
 
   const handleRequestFinalize = () => {
+    if (pendingDraft) return;
     const hasAnyChip =
       useChip &&
       Object.values(draft.chips).some((val) => normalizeZero(val) !== 0);
@@ -316,6 +327,15 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
           </div>
         )}
       </div>
+
+      {pendingDraft && (
+        <div role="alert" className="surface-card p-3 text-sm">
+          変更をバックアップできませんでした。保存領域を確認して再試行してください。
+          <button type="button" className="btn btn-secondary" onClick={() => persistDraftEdit(pendingDraft)}>
+            再試行
+          </button>
+        </div>
+      )}
 
       {/* Scrollable Sticky Scoreboard Table */}
       <div
@@ -576,7 +596,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
                 type="button"
                 className="btn btn-primary"
                 onClick={handleOpenNewGame}
-                disabled={saving}
+                disabled={saving || Boolean(pendingDraft)}
               >
                 <PlusCircle size={18} />
                 <span>入力</span>
@@ -587,7 +607,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => setChipModalOpen(true)}
-                  disabled={saving}
+                  disabled={saving || Boolean(pendingDraft)}
                 >
                   <Coins size={18} />
                   <span>チップ</span>
@@ -614,7 +634,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
                 backgroundColor: '#1e293b',
               }}
               onClick={handleRequestFinalize}
-              disabled={saving}
+              disabled={saving || Boolean(pendingDraft)}
             >
               <Save size={18} />
               <span>
