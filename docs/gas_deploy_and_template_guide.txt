@@ -73,22 +73,22 @@ function doPost(e) {
       });
     }
 
-    if (action === 'getInitialData') {
-      const data = getInitialData_(ss);
-      return jsonResponse_({
-        status: 'ok',
-        apiVersion: API_VERSION,
-        players: data.players,
-        daily_records: data.daily_records,
-        game_details: data.game_details,
-        settings: data.settings,
-      });
-    }
-
-    // 書き込み系アクションは排他制御（ScriptLock）を適用
+    // シートの読み取り・書き込みアクションは排他制御（ScriptLock）を適用
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
+      if (action === 'getInitialData') {
+        const data = getInitialData_(ss);
+        return jsonResponse_({
+          status: 'ok',
+          apiVersion: API_VERSION,
+          players: data.players,
+          daily_records: data.daily_records,
+          game_details: data.game_details,
+          settings: data.settings,
+        });
+      }
+
       if (action === 'saveSettings') {
         const settings = saveSettings_(ss, req.settings || []);
         return jsonResponse_({
