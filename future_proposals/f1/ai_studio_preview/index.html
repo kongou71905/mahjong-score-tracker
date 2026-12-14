@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>f1 画面イメージ サンプルプレビュー</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #f5f4ef;
+      color: #1e293b;
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    }
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 12px;
+      background: #ffffff;
+      border-bottom: 1px solid #e2e8f0;
+      z-index: 10;
+    }
+    .toolbar.hidden { display: none; }
+    .tab-btn {
+      appearance: none;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #334155;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: #185c37;
+      border-color: #185c37;
+      color: #ffffff;
+    }
+    .fs-btn {
+      appearance: none;
+      border: 1px solid #1e293b;
+      background: #1e293b;
+      color: #ffffff;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px;
+      overflow: hidden;
+      position: relative;
+    }
+    .stage.fullscreen {
+      padding: 0;
+    }
+    .stage img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border-radius: 8px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
+    }
+    .stage.fullscreen img {
+      border-radius: 0;
+      box-shadow: none;
+    }
+    .exit-fs {
+      position: fixed;
+      top: 10px;
+      right: 10px;
+      z-index: 20;
+      background: rgba(30, 41, 59, 0.78);
+      color: #fff;
+      border: none;
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      display: none;
+    }
+    .exit-fs.visible { display: block; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div id="toolbar" class="toolbar">
+      <button class="tab-btn active" data-src="./score_display_modal.jpg">1. 点数表示（所持点数）</button>
+      <button class="tab-btn" data-src="./score_display_modal_diff.jpg">2. 点数表示（他3人との点差）</button>
+      <button class="tab-btn" data-src="./score_calc_modal.jpg">3. 点数計算モーダル</button>
+      <button id="fsBtn" class="fs-btn">余白なし表示</button>
+    </div>
+    <div id="stage" class="stage">
+      <img id="previewImg" src="./score_display_modal.jpg" alt="サンプル画像" />
+    </div>
+  </div>
+  <button id="exitFsBtn" class="exit-fs">メニューを表示</button>
+
+  <script>
+    const buttons = document.querySelectorAll('.tab-btn');
+    const previewImg = document.getElementById('previewImg');
+    const toolbar = document.getElementById('toolbar');
+    const stage = document.getElementById('stage');
+    const fsBtn = document.getElementById('fsBtn');
+    const exitFsBtn = document.getElementById('exitFsBtn');
+
+    buttons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        buttons.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        previewImg.src = btn.getAttribute('data-src');
+      });
+    });
+
+    fsBtn.addEventListener('click', () => {
+      toolbar.classList.add('hidden');
+      stage.classList.add('fullscreen');
+      exitFsBtn.classList.add('visible');
+    });
+
+    exitFsBtn.addEventListener('click', () => {
+      toolbar.classList.remove('hidden');
+      stage.classList.remove('fullscreen');
+      exitFsBtn.classList.remove('visible');
+    });
+  </script>
+</body>
+</html>
