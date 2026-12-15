@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { X } from 'lucide-react';
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
 import { Player } from '../types/mahjong';
 import { formatNumber, formatPoint, normalizeZero } from '../utils/mahjongCalc';
 
@@ -18,10 +19,15 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
   rate,
   onClose,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(open, dialogRef, onClose);
+
   if (!open) return null;
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-40 flex items-center justify-center p-4"
       style={{ backgroundColor: 'rgba(26, 27, 25, 0.5)' }}
       role="dialog"

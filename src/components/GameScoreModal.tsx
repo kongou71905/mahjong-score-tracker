@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Calculator, Check, Delete, Trash2, X } from 'lucide-react';
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
 import {
   DraftGame,
   GameDetail,
@@ -113,6 +114,8 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
     expected: number;
   } | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(open, dialogRef, onClose);
 
   const participantMap = useMemo(
     () => new Map(participants.map((p) => [p.player_id, p])),
@@ -369,6 +372,8 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-40 flex items-end sm:items-center justify-center sm:p-2"
       style={{ backgroundColor: 'rgba(26, 27, 25, 0.5)' }}
       role="dialog"

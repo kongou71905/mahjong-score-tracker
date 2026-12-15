@@ -1,15 +1,21 @@
 import {
   DEFAULT_RULE_CONFIG,
   DailyRecord,
+  DraftGame,
   GameDetail,
   InitialDataPayload,
   Player,
+  RuleConfig,
   SessionDraft,
   SettingRow,
   StorageMode,
+  WINDS,
+  Wind,
 } from '../types/mahjong';
 import {
   getNowTimestamp,
+  normalizeZero,
+  parseRuleSnapshot,
   parseSettingsRowsToRuleConfig,
   ruleConfigToSettingsRows,
   sanitizeRuleConfig,
@@ -55,6 +61,232 @@ export function validateGasUrl(rawUrl: string): {
   return { valid: true };
 }
 
+export interface DraftStorageTarget {
+  mode: StorageMode;
+  gasUrl: string;
+}
+
+interface PersistedDraftEnvelope {
+  version: 2;
+  storage_mode: StorageMode;
+  gas_url: string;
+  session_id: string;
+  revision: number;
+  updated_at: number;
+  draft: SessionDraft;
+}
+
+export interface RestoreDraftResult {
+  draft: SessionDraft | null;
+  error?: string;
+}
+
+export interface SaveDraftResult {
+  draft: SessionDraft;
+  saved: boolean;
+  conflictWarning?: string;
+  error?: string;
+}
+
+function normalizeDraftTarget(target: DraftStorageTarget): {
+  storage_mode: StorageMode;
+  gas_url: string;
+} {
+  return {
+    storage_mode: target.mode,
+    gas_url: target.mode === 'gas' ? target.gasUrl.trim() : '',
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+function isFiniteInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isWind(value: unknown): value is Wind {
+  return typeof value === 'string' && (WINDS as string[]).includes(value);
+}
+
+function validateGameDetail(raw: unknown): GameDetail | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    !isNonEmptyString(raw.session_id) ||
+    !isNonEmptyString(raw.date) ||
+    !isFiniteInteger(raw.game_number) ||
+    raw.game_number < 1 ||
+    !isNonEmptyString(raw.player_id) ||
+    typeof raw.player_name !== 'string' ||
+    !isWind(raw.wind) ||
+    !isFiniteInteger(raw.raw_score) ||
+    !isFiniteInteger(raw.rank) ||
+    raw.rank < 1 ||
+    raw.rank > 4 ||
+    typeof raw.is_tobi !== 'boolean' ||
+    !isFiniteInteger(raw.tobi_count) ||
+    raw.tobi_count < 0 ||
+    typeof raw.is_yakitori !== 'boolean' ||
+    !isFiniteNumber(raw.final_point)
+  ) {
+    return null;
+  }
+
+  return {
+    session_id: raw.session_id,
+    date: raw.date,
+    game_number: raw.game_number,
+    player_id: raw.player_id,
+    player_name: raw.player_name,
+    wind: raw.wind,
+    raw_score: raw.raw_score,
+    rank: raw.rank,
+    is_tobi: raw.is_tobi,
+    tobi_count: raw.tobi_count,
+    is_yakitori: raw.is_yakitori,
+    final_point: raw.final_point,
+  };
+}
+
+function validateDraftGame(raw: unknown): DraftGame | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    !isFiniteInteger(raw.game_number) ||
+    raw.game_number < 1 ||
+    !Array.isArray(raw.details) ||
+    raw.details.length !== 4
+  ) {
+    return null;
+  }
+
+  const details: GameDetail[] = [];
+  for (const item of raw.details) {
+    const validated = validateGameDetail(item);
+    if (!validated) return null;
+    details.push(validated);
+  }
+
+  return {
+    game_number: raw.game_number,
+    details,
+  };
+}
+
+function validateRuleSnapshotObject(raw: unknown): RuleConfig | null {
+  if (!isPlainObject(raw)) return null;
+  if (raw.game_type !== 'hanchan' && raw.game_type !== 'tonpuu') {
+    return null;
+  }
+  const partial: Partial<Record<keyof RuleConfig, string>> = {};
+  for (const key of Object.keys(DEFAULT_RULE_CONFIG) as (keyof RuleConfig)[]) {
+    const val = raw[key];
+    if (typeof val === 'string') {
+      partial[key] = val;
+    } else if (val !== undefined) {
+      return null;
+    }
+  }
+  return sanitizeRuleConfig(partial, DEFAULT_RULE_CONFIG);
+}
+
+function validateSessionDraft(raw: unknown): SessionDraft | null {
+  if (!isPlainObject(raw)) return null;
+  if (raw.mode !== 'new' && raw.mode !== 'edit' && raw.mode !== 'view') {
+    return null;
+  }
+  if (
+    !isNonEmptyString(raw.session_id) ||
+    !isNonEmptyString(raw.date) ||
+    !Array.isArray(raw.participant_ids) ||
+    raw.participant_ids.length < 4 ||
+    !raw.participant_ids.every(isNonEmptyString) ||
+    !Array.isArray(raw.games) ||
+    !isPlainObject(raw.chips)
+  ) {
+    return null;
+  }
+
+  const ruleSnapshot = validateRuleSnapshotObject(raw.rule_snapshot);
+  if (!ruleSnapshot) return null;
+
+  const games: DraftGame[] = [];
+  for (const gameItem of raw.games) {
+    const validatedGame = validateDraftGame(gameItem);
+    if (!validatedGame) return null;
+    games.push(validatedGame);
+  }
+
+  const chips: Record<string, number> = {};
+  for (const [playerId, chipVal] of Object.entries(raw.chips)) {
+    if (!isNonEmptyString(playerId) || !isFiniteInteger(chipVal)) {
+      return null;
+    }
+    chips[playerId] = normalizeZero(chipVal);
+  }
+
+  if (
+    raw.revision !== undefined &&
+    (!isFiniteInteger(raw.revision) || raw.revision < 0)
+  ) {
+    return null;
+  }
+
+  return {
+    mode: raw.mode,
+    session_id: raw.session_id,
+    date: raw.date,
+    participant_ids: [...raw.participant_ids],
+    rule_snapshot: ruleSnapshot,
+    games,
+    chips,
+    ...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+  };
+}
+
+function validatePersistedEnvelope(raw: unknown): PersistedDraftEnvelope | null {
+  if (!isPlainObject(raw)) return null;
+  if (raw.version !== 2) return null;
+  if (raw.storage_mode !== 'gas' && raw.storage_mode !== 'local') return null;
+  if (typeof raw.gas_url !== 'string') return null;
+  if (raw.storage_mode === 'gas' && raw.gas_url.trim() === '') return null;
+  if (raw.storage_mode === 'local' && raw.gas_url !== '') return null;
+  if (
+    !isNonEmptyString(raw.session_id) ||
+    !isFiniteInteger(raw.revision) ||
+    raw.revision < 1 ||
+    !isFiniteNumber(raw.updated_at)
+  ) {
+    return null;
+  }
+
+  const draft = validateSessionDraft(raw.draft);
+  if (!draft || draft.mode !== 'new' || draft.session_id !== raw.session_id) {
+    return null;
+  }
+
+  return {
+    version: 2,
+    storage_mode: raw.storage_mode,
+    gas_url: raw.gas_url.trim(),
+    session_id: raw.session_id,
+    revision: raw.revision,
+    updated_at: raw.updated_at,
+    draft: {
+      ...draft,
+      revision: raw.revision,
+    },
+  };
+}
+
 export function getSavedGasUrl(): string {
   return localStorage.getItem(LS_GAS_URL) ?? '';
 }
@@ -75,45 +307,175 @@ export function setStorageMode(mode: StorageMode): void {
   localStorage.setItem(LS_STORAGE_MODE, mode);
 }
 
-function normalizeRestoredDraft(raw: unknown): SessionDraft | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const draft = raw as Partial<SessionDraft>;
-  if (!draft.session_id || !Array.isArray(draft.participant_ids)) {
-    return null;
+export function getNewSessionDraft(
+  target: DraftStorageTarget
+): RestoreDraftResult {
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(LS_DRAFT_NEW);
+  } catch {
+    return {
+      draft: null,
+      error:
+        '未確定の対局データ（下書き）の読み込み中にストレージアクセスエラーが発生しました。',
+    };
   }
-  return {
-    mode: draft.mode === 'edit' || draft.mode === 'view' ? draft.mode : 'new',
-    session_id: draft.session_id,
-    date: typeof draft.date === 'string' ? draft.date : '',
-    participant_ids: draft.participant_ids,
-    rule_snapshot: sanitizeRuleConfig(
-      (draft.rule_snapshot ?? {}) as Record<string, string>,
-      DEFAULT_RULE_CONFIG
-    ),
-    games: Array.isArray(draft.games) ? draft.games : [],
-    chips: draft.chips && typeof draft.chips === 'object' ? draft.chips : {},
-  };
+  if (!raw) {
+    return { draft: null };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    try {
+      localStorage.removeItem(LS_DRAFT_NEW);
+    } catch {
+      // Ignore cleanup error
+    }
+    return {
+      draft: null,
+      error:
+        '保存されていた未確定の対局データ（下書き）が破損していたため復元しませんでした。',
+    };
+  }
+
+  const envelope = validatePersistedEnvelope(parsed);
+  if (!envelope) {
+    try {
+      localStorage.removeItem(LS_DRAFT_NEW);
+    } catch {
+      // Ignore cleanup error
+    }
+    return {
+      draft: null,
+      error:
+        '保存されていた未確定の対局データ（下書き）の形式が不正なため復元しませんでした。',
+    };
+  }
+
+  const normalized = normalizeDraftTarget(target);
+  if (
+    envelope.storage_mode !== normalized.storage_mode ||
+    envelope.gas_url !== normalized.gas_url
+  ) {
+    return { draft: null };
+  }
+
+  return { draft: envelope.draft };
 }
 
-export function getNewSessionDraft(): SessionDraft | null {
+export function saveNewSessionDraft(
+  draft: SessionDraft,
+  target: DraftStorageTarget
+): SaveDraftResult {
+  const normalized = normalizeDraftTarget(target);
+  const expectedPrevRevision = draft.revision ?? 0;
+  let conflictWarning: string | undefined;
+  let baseRevision = expectedPrevRevision;
+
   try {
     const raw = localStorage.getItem(LS_DRAFT_NEW);
-    return raw ? normalizeRestoredDraft(JSON.parse(raw)) : null;
+    if (raw) {
+      const existing = validatePersistedEnvelope(JSON.parse(raw));
+      if (
+        existing &&
+        existing.storage_mode === normalized.storage_mode &&
+        existing.gas_url === normalized.gas_url &&
+        existing.session_id === draft.session_id &&
+        existing.revision > expectedPrevRevision
+      ) {
+        baseRevision = existing.revision;
+        conflictWarning =
+          '別のタブでも同じ対局の下書きが更新されています。内容の競合にご注意ください。';
+      }
+    }
   } catch {
-    return null;
+    // Ignore pre-read issues; attempt save below
+  }
+
+  const nextRevision = baseRevision + 1;
+  const nextDraft: SessionDraft = {
+    ...draft,
+    revision: nextRevision,
+  };
+
+  const envelope: PersistedDraftEnvelope = {
+    version: 2,
+    storage_mode: normalized.storage_mode,
+    gas_url: normalized.gas_url,
+    session_id: nextDraft.session_id,
+    revision: nextRevision,
+    updated_at: Date.now(),
+    draft: nextDraft,
+  };
+
+  try {
+    localStorage.setItem(LS_DRAFT_NEW, JSON.stringify(envelope));
+    return {
+      draft: nextDraft,
+      saved: true,
+      conflictWarning,
+    };
+  } catch {
+    return {
+      draft: nextDraft,
+      saved: false,
+      conflictWarning,
+      error:
+        'ブラウザへの一時バックアップ保存に失敗しました（画面上の入力は継続できますが、再読み込みすると失われる可能性があります）。',
+    };
   }
 }
 
-export function saveNewSessionDraft(draft: SessionDraft): void {
-  localStorage.setItem(LS_DRAFT_NEW, JSON.stringify(draft));
-}
+export function clearNewSessionDraft(expected?: {
+  sessionId: string;
+  revision?: number;
+  target?: DraftStorageTarget;
+}): void {
+  try {
+    if (!expected) {
+      localStorage.removeItem(LS_DRAFT_NEW);
+      return;
+    }
+    const raw = localStorage.getItem(LS_DRAFT_NEW);
+    if (!raw) return;
 
-export function clearNewSessionDraft(): void {
-  localStorage.removeItem(LS_DRAFT_NEW);
+    const parsed = JSON.parse(raw);
+    const envelope = validatePersistedEnvelope(parsed);
+    if (!envelope) {
+      return;
+    }
+    if (envelope.session_id !== expected.sessionId) {
+      return;
+    }
+    if (expected.target) {
+      const normalized = normalizeDraftTarget(expected.target);
+      if (
+        envelope.storage_mode !== normalized.storage_mode ||
+        envelope.gas_url !== normalized.gas_url
+      ) {
+        return;
+      }
+    }
+    if (
+      typeof expected.revision === 'number' &&
+      envelope.revision !== expected.revision
+    ) {
+      return;
+    }
+    localStorage.removeItem(LS_DRAFT_NEW);
+  } catch {
+    // Ignore storage cleanup errors
+  }
 }
 
 export function clearEditSessionDraft(): void {
-  localStorage.removeItem(LS_DRAFT_EDIT);
+  try {
+    localStorage.removeItem(LS_DRAFT_EDIT);
+  } catch {
+    // Ignore storage cleanup errors
+  }
 }
 
 /**
@@ -136,7 +498,8 @@ export function applyQueryGasUrlOnStartup(): {
     return { applied: false, error: check.message };
   }
   const prevUrl = getSavedGasUrl();
-  if (prevUrl !== trimmed) {
+  const prevMode = getStorageMode();
+  if (prevMode !== 'gas' || prevUrl !== trimmed) {
     clearNewSessionDraft();
     clearEditSessionDraft();
   }
@@ -409,6 +772,90 @@ export async function saveSessionApi(
   return { skipped: Boolean(res.skipped) };
 }
 
+export function doesSessionMatchSavedData(
+  savedData: InitialDataPayload,
+  payload: {
+    session_id: string;
+    daily_records: DailyRecord[];
+    game_details: GameDetail[];
+  }
+): boolean {
+  const expectedDaily = payload.daily_records
+    .filter((r) => !(r.game_count === 0 && r.chip_diff === 0))
+    .slice()
+    .sort((a, b) => a.player_id.localeCompare(b.player_id));
+  const actualDaily = savedData.daily_records
+    .filter((r) => r.session_id === payload.session_id)
+    .slice()
+    .sort((a, b) => a.player_id.localeCompare(b.player_id));
+
+  if (expectedDaily.length !== actualDaily.length) {
+    return false;
+  }
+
+  for (let i = 0; i < expectedDaily.length; i++) {
+    const exp = expectedDaily[i];
+    const act = actualDaily[i];
+    if (
+      exp.session_id !== act.session_id ||
+      exp.date !== act.date ||
+      exp.player_id !== act.player_id ||
+      exp.game_count !== act.game_count ||
+      exp.chip_diff !== act.chip_diff ||
+      exp.chip_point !== act.chip_point ||
+      exp.total_point !== act.total_point
+    ) {
+      return false;
+    }
+    const expRule = parseRuleSnapshot(exp.rule_snapshot, DEFAULT_RULE_CONFIG);
+    const actRule = parseRuleSnapshot(act.rule_snapshot, DEFAULT_RULE_CONFIG);
+    if (JSON.stringify(expRule) !== JSON.stringify(actRule)) {
+      return false;
+    }
+  }
+
+  const sortDetails = (a: GameDetail, b: GameDetail) => {
+    if (a.game_number !== b.game_number) {
+      return a.game_number - b.game_number;
+    }
+    const windDiff = WINDS.indexOf(a.wind) - WINDS.indexOf(b.wind);
+    if (windDiff !== 0) return windDiff;
+    return a.player_id.localeCompare(b.player_id);
+  };
+
+  const expectedDetails = payload.game_details.slice().sort(sortDetails);
+  const actualDetails = savedData.game_details
+    .filter((g) => g.session_id === payload.session_id)
+    .slice()
+    .sort(sortDetails);
+
+  if (expectedDetails.length !== actualDetails.length) {
+    return false;
+  }
+
+  for (let i = 0; i < expectedDetails.length; i++) {
+    const exp = expectedDetails[i];
+    const act = actualDetails[i];
+    if (
+      exp.session_id !== act.session_id ||
+      exp.date !== act.date ||
+      exp.game_number !== act.game_number ||
+      exp.player_id !== act.player_id ||
+      exp.wind !== act.wind ||
+      exp.raw_score !== act.raw_score ||
+      exp.rank !== act.rank ||
+      exp.is_tobi !== act.is_tobi ||
+      exp.tobi_count !== act.tobi_count ||
+      exp.is_yakitori !== act.is_yakitori ||
+      exp.final_point !== act.final_point
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export async function updateSessionApi(
   mode: StorageMode,
   gasUrl: string,
@@ -423,6 +870,14 @@ export async function updateSessionApi(
   );
   if (mode === 'local') {
     const db = readLocalDb();
+    const exists =
+      db.daily_records.some((r) => r.session_id === payload.session_id) ||
+      db.game_details.some((g) => g.session_id === payload.session_id);
+    if (!exists) {
+      throw new Error(
+        '対象の対局データはすでに削除されているため更新できません。過去データ画面を再読込してください。'
+      );
+    }
     db.daily_records = db.daily_records.filter(
       (r) => r.session_id !== payload.session_id
     );

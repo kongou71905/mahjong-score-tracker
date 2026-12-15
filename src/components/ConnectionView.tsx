@@ -111,8 +111,17 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
 
   const handleLocalStart = async () => {
     setSaving(true);
+    setTestResult(null);
     try {
       await onUseLocalMode();
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'ブラウザ保存モードの初期化に失敗しました。',
+      });
     } finally {
       setSaving(false);
     }

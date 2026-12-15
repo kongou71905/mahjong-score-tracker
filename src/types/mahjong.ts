@@ -78,6 +78,7 @@ export interface SessionDraft {
   rule_snapshot: RuleConfig;
   games: DraftGame[];
   chips: Record<string, number>; // player_id -> chip_diff
+  revision?: number;
 }
 
 export interface InitialDataPayload {

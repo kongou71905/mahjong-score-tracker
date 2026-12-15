@@ -73,22 +73,22 @@ function doPost(e) {
       });
     }
 
-    if (action === 'getInitialData') {
-      const data = getInitialData_(ss);
-      return jsonResponse_({
-        status: 'ok',
-        apiVersion: API_VERSION,
-        players: data.players,
-        daily_records: data.daily_records,
-        game_details: data.game_details,
-        settings: data.settings,
-      });
-    }
-
-    // 書き込み系アクションは排他制御（ScriptLock）を適用
+    // シートの読み取り・書き込みアクションは排他制御（ScriptLock）を適用
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
+      if (action === 'getInitialData') {
+        const data = getInitialData_(ss);
+        return jsonResponse_({
+          status: 'ok',
+          apiVersion: API_VERSION,
+          players: data.players,
+          daily_records: data.daily_records,
+          game_details: data.game_details,
+          settings: data.settings,
+        });
+      }
+
       if (action === 'saveSettings') {
         const settings = saveSettings_(ss, req.settings || []);
         return jsonResponse_({
@@ -134,7 +134,11 @@ function doPost(e) {
 
       throw new Error('未対応のアクションです: ' + action);
     } finally {
-      lock.releaseLock();
+      try {
+        SpreadsheetApp.flush();
+      } finally {
+        lock.releaseLock();
+      }
     }
   } catch (err) {
     return jsonResponse_({
@@ -188,16 +192,95 @@ function toBoolean_(val) {
   return val === true || String(val).trim().toUpperCase() === 'TRUE';
 }
 
-function appendRowsFormatted_(sheet, rows, textColIndexes1Based) {
-  if (!rows || rows.length === 0) return;
-  const startRow = sheet.getLastRow() + 1;
-  const numRows = rows.length;
-  const numCols = rows[0].length;
-  for (let i = 0; i < textColIndexes1Based.length; i++) {
-    const col = textColIndexes1Based[i];
-    sheet.getRange(startRow, col, numRows, 1).setNumberFormat('@');
+function cellText_(val) {
+  return {
+    userEnteredValue: {
+      stringValue: String(val === null || val === undefined ? '' : val),
+    },
+    userEnteredFormat: {
+      numberFormat: { type: 'TEXT', pattern: '@' },
+    },
+  };
+}
+
+function cellNumber_(val) {
+  return {
+    userEnteredValue: {
+      numberValue: Number(val) || 0,
+    },
+  };
+}
+
+function cellBool_(val) {
+  return {
+    userEnteredValue: {
+      boolValue: Boolean(val),
+    },
+  };
+}
+
+function executeSheetsBatchUpdate_(ss, requests) {
+  if (!requests || requests.length === 0) return;
+  Sheets.Spreadsheets.batchUpdate({ requests: requests }, ss.getId());
+}
+
+function buildAppendCellsRequest_(sheet, cellRows) {
+  return {
+    appendCells: {
+      sheetId: sheet.getSheetId(),
+      rows: cellRows.map((cells) => ({ values: cells })),
+      fields: 'userEnteredValue,userEnteredFormat.numberFormat',
+    },
+  };
+}
+
+function buildReplaceRowsRequests_(sheet, cellRows, numCols) {
+  const sheetId = sheet.getSheetId();
+  const lastRow = sheet.getLastRow();
+  const maxRows = sheet.getMaxRows();
+  const neededRows = 1 + cellRows.length;
+  const requests = [];
+
+  if (neededRows > maxRows) {
+    requests.push({
+      appendDimension: {
+        sheetId: sheetId,
+        dimension: 'ROWS',
+        length: neededRows - maxRows,
+      },
+    });
   }
-  sheet.getRange(startRow, 1, numRows, numCols).setValues(rows);
+
+  if (cellRows.length > 0) {
+    requests.push({
+      updateCells: {
+        start: {
+          sheetId: sheetId,
+          rowIndex: 1,
+          columnIndex: 0,
+        },
+        rows: cellRows.map((cells) => ({ values: cells })),
+        fields: 'userEnteredValue,userEnteredFormat.numberFormat',
+      },
+    });
+  }
+
+  if (lastRow > neededRows) {
+    requests.push({
+      updateCells: {
+        range: {
+          sheetId: sheetId,
+          startRowIndex: neededRows,
+          endRowIndex: lastRow,
+          startColumnIndex: 0,
+          endColumnIndex: numCols,
+        },
+        fields: 'userEnteredValue',
+      },
+    });
+  }
+
+  return requests;
 }
 
 function getInitialData_(ss) {
@@ -318,20 +401,14 @@ function saveSettings_(ss, incomingSettings) {
     };
   });
 
-  const values = orderedKeys.map((k) => [
-    rowMap[k].setting_key,
-    rowMap[k].setting_value,
-    rowMap[k].updated_at,
+  const cellRows = orderedKeys.map((k) => [
+    cellText_(rowMap[k].setting_key),
+    cellText_(rowMap[k].setting_value),
+    cellText_(rowMap[k].updated_at),
   ]);
 
-  const lastRow = sheet.getLastRow();
-  if (lastRow > 1) {
-    sheet.getRange(2, 1, lastRow - 1, 3).clearContent();
-  }
-  if (values.length > 0) {
-    sheet.getRange(2, 1, values.length, 3).setNumberFormat('@');
-    sheet.getRange(2, 1, values.length, 3).setValues(values);
-  }
+  const requests = buildReplaceRowsRequests_(sheet, cellRows, 3);
+  executeSheetsBatchUpdate_(ss, requests);
 
   return orderedKeys.map((k) => rowMap[k]);
 }
@@ -400,23 +477,15 @@ function savePlayers_(ss, incomingPlayers) {
     }
   });
 
-  const values = players.map((p) => [
-    p.player_id,
-    p.name,
-    p.is_active,
-    p.created_at,
+  const cellRows = players.map((p) => [
+    cellText_(p.player_id),
+    cellText_(p.name),
+    cellBool_(p.is_active),
+    cellText_(p.created_at),
   ]);
 
-  const lastRow = sheet.getLastRow();
-  if (lastRow > 1) {
-    sheet.getRange(2, 1, lastRow - 1, 4).clearContent();
-  }
-  if (values.length > 0) {
-    sheet.getRange(2, 1, values.length, 1).setNumberFormat('@');
-    sheet.getRange(2, 2, values.length, 1).setNumberFormat('@');
-    sheet.getRange(2, 4, values.length, 1).setNumberFormat('@');
-    sheet.getRange(2, 1, values.length, 4).setValues(values);
-  }
+  const requests = buildReplaceRowsRequests_(sheet, cellRows, 4);
+  executeSheetsBatchUpdate_(ss, requests);
 
   return players;
 }
@@ -427,54 +496,87 @@ function sessionExists_(sheet, sessionId) {
   return rows.some((r) => String(r[0] || '') === target);
 }
 
-function deleteRowsBySessionId_(sheet, sessionId) {
+function collectRowIndicesBySessionId_(sheet, sessionId) {
   const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return;
+  if (lastRow <= 1) return [];
   const target = String(sessionId || '');
   const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-  for (let i = ids.length - 1; i >= 0; i--) {
+  const indices = [];
+  for (let i = 0; i < ids.length; i++) {
     if (String(ids[i][0] || '') === target) {
-      sheet.deleteRow(i + 2);
+      indices.push(i + 1); // 0-based row index in sheet
     }
   }
+  return indices;
 }
 
-function writeSessionRows_(dailySheet, detailsSheet, payload) {
+function buildDeleteDimensionRequests_(sheet, rowIndices0Based) {
+  if (!rowIndices0Based || rowIndices0Based.length === 0) return [];
+  const sheetId = sheet.getSheetId();
+  const requests = [];
+  let i = rowIndices0Based.length - 1;
+  while (i >= 0) {
+    const endIndex = rowIndices0Based[i] + 1;
+    while (i > 0 && rowIndices0Based[i - 1] === rowIndices0Based[i] - 1) {
+      i -= 1;
+    }
+    const startIndex = rowIndices0Based[i];
+    requests.push({
+      deleteDimension: {
+        range: {
+          sheetId: sheetId,
+          dimension: 'ROWS',
+          startIndex: startIndex,
+          endIndex: endIndex,
+        },
+      },
+    });
+    i -= 1;
+  }
+  return requests;
+}
+
+function buildSessionWriteRequests_(dailySheet, detailsSheet, payload) {
   const dailyRecords = (payload.daily_records || []).filter(
     (r) => !(Number(r.game_count) === 0 && Number(r.chip_diff) === 0)
   );
   const gameDetails = payload.game_details || [];
 
-  const dailyValues = dailyRecords.map((r) => [
-    String(r.session_id || ''),
-    String(r.date || ''),
-    String(r.player_id || ''),
-    String(r.player_name || ''),
-    Number(r.game_count) || 0,
-    Number(r.chip_diff) || 0,
-    Number(r.chip_point) || 0,
-    Number(r.total_point) || 0,
-    String(r.rule_snapshot || ''),
+  const dailyCellRows = dailyRecords.map((r) => [
+    cellText_(r.session_id),
+    cellText_(r.date),
+    cellText_(r.player_id),
+    cellText_(r.player_name),
+    cellNumber_(r.game_count),
+    cellNumber_(r.chip_diff),
+    cellNumber_(r.chip_point),
+    cellNumber_(r.total_point),
+    cellText_(r.rule_snapshot),
   ]);
 
-  const detailValues = gameDetails.map((g) => [
-    String(g.session_id || ''),
-    String(g.date || ''),
-    Number(g.game_number) || 0,
-    String(g.player_id || ''),
-    String(g.player_name || ''),
-    String(g.wind || ''),
-    Number(g.raw_score) || 0,
-    Number(g.rank) || 0,
-    Boolean(g.is_tobi),
-    Number(g.tobi_count) || 0,
-    Boolean(g.is_yakitori),
-    Number(g.final_point) || 0,
+  const detailCellRows = gameDetails.map((g) => [
+    cellText_(g.session_id),
+    cellText_(g.date),
+    cellNumber_(g.game_number),
+    cellText_(g.player_id),
+    cellText_(g.player_name),
+    cellText_(g.wind),
+    cellNumber_(g.raw_score),
+    cellNumber_(g.rank),
+    cellBool_(g.is_tobi),
+    cellNumber_(g.tobi_count),
+    cellBool_(g.is_yakitori),
+    cellNumber_(g.final_point),
   ]);
 
-  // 日付・ID・名前・rule_snapshot は文字列書式（@）で保存
-  appendRowsFormatted_(dailySheet, dailyValues, [1, 2, 3, 4, 9]);
-  appendRowsFormatted_(detailsSheet, detailValues, [1, 2, 4, 5, 6]);
+  const requests = [];
+  if (dailyCellRows.length > 0) {
+    requests.push(buildAppendCellsRequest_(dailySheet, dailyCellRows));
+  }
+  if (detailCellRows.length > 0) {
+    requests.push(buildAppendCellsRequest_(detailsSheet, detailCellRows));
+  }
+  return requests;
 }
 
 function saveSession_(ss, payload) {
@@ -492,7 +594,8 @@ function saveSession_(ss, payload) {
     return true; // 重複送信時はスキップ
   }
 
-  writeSessionRows_(dailySheet, detailsSheet, payload);
+  const requests = buildSessionWriteRequests_(dailySheet, detailsSheet, payload);
+  executeSheetsBatchUpdate_(ss, requests);
   return false;
 }
 
@@ -504,9 +607,20 @@ function updateSession_(ss, payload) {
   const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
   const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
 
-  deleteRowsBySessionId_(dailySheet, sessionId);
-  deleteRowsBySessionId_(detailsSheet, sessionId);
-  writeSessionRows_(dailySheet, detailsSheet, payload);
+  const dailyIndices = collectRowIndicesBySessionId_(dailySheet, sessionId);
+  const detailIndices = collectRowIndicesBySessionId_(detailsSheet, sessionId);
+  if (dailyIndices.length === 0 && detailIndices.length === 0) {
+    throw new Error(
+      '対象の対局データはすでに削除されているため更新できません。過去データ画面を再読込してください。'
+    );
+  }
+
+  const requests = []
+    .concat(buildDeleteDimensionRequests_(dailySheet, dailyIndices))
+    .concat(buildDeleteDimensionRequests_(detailsSheet, detailIndices))
+    .concat(buildSessionWriteRequests_(dailySheet, detailsSheet, payload));
+
+  executeSheetsBatchUpdate_(ss, requests);
 }
 
 function deleteSession_(ss, sessionId) {
@@ -517,12 +631,23 @@ function deleteSession_(ss, sessionId) {
   const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
   const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
 
-  deleteRowsBySessionId_(dailySheet, target);
-  deleteRowsBySessionId_(detailsSheet, target);
+  const dailyIndices = collectRowIndicesBySessionId_(dailySheet, target);
+  const detailIndices = collectRowIndicesBySessionId_(detailsSheet, target);
+  const requests = []
+    .concat(buildDeleteDimensionRequests_(dailySheet, dailyIndices))
+    .concat(buildDeleteDimensionRequests_(detailsSheet, detailIndices));
+
+  executeSheetsBatchUpdate_(ss, requests);
 }
 ===== ここまでコピー =====
 
 (3) 上部の保存アイコン（または Ctrl+S / Macは Cmd+S）を押して保存します。
+
+(4) 【重要】Google Sheets API サービスの追加
+    1. Apps Script エディタ左側の「サービス」横の「＋」をクリックします。
+    2. 一覧から「Google Sheets API」を選択します。
+    3. 識別子が「Sheets」になっていることを確認し、「追加」をクリックします。
+    ※この設定を行わないと、保存・更新・削除時に `Sheets is not defined` エラーになります。
 
 
 ------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshCw, Settings2 } from 'lucide-react';
+import { RefreshCw, Settings2, X } from 'lucide-react';
 import { ConnectionView } from './components/ConnectionView';
 import { HistoryView } from './components/HistoryView';
 import { PlayersView } from './components/PlayersView';
@@ -13,6 +13,7 @@ import {
   clearGasUrlFromAddressBar,
   clearNewSessionDraft,
   deleteSessionApi,
+  doesSessionMatchSavedData,
   fetchInitialData,
   getNewSessionDraft,
   getSavedGasUrl,
@@ -31,6 +32,7 @@ import {
   DEFAULT_RULE_CONFIG,
   DailyRecord,
   GameDetail,
+  InitialDataPayload,
   Player,
   RuleConfig,
   SessionDraft,
@@ -56,6 +58,40 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [bootError, setBootError] = useState<string | null>(null);
   const [queryNotice, setQueryNotice] = useState<string | null>(null);
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState<boolean>(false);
+
+  const applyFetchedData = useCallback(
+    (
+      data: InitialDataPayload,
+      mode: StorageMode,
+      url: string,
+      restoreDraftOnLoad: boolean
+    ) => {
+      setPlayers(data.players);
+      setDailyRecords(data.daily_records);
+      setGameDetails(data.game_details);
+      setRules(parseSettingsRowsToRuleConfig(data.settings));
+      setSyncNotice(null);
+
+      if (restoreDraftOnLoad) {
+        clearEditSessionDraft();
+        const restored = getNewSessionDraft({ mode, gasUrl: url });
+        if (restored.error) {
+          setDraftNotice(restored.error);
+        }
+        if (restored.draft) {
+          setActiveDraft(restored.draft);
+          setView('scoreboard');
+          return;
+        }
+      }
+      setActiveDraft(null);
+      setView('top');
+    },
+    []
+  );
 
   const loadData = useCallback(
     async (mode: StorageMode, url: string, restoreDraftOnLoad: boolean) => {
@@ -63,21 +99,7 @@ export default function App() {
       setBootError(null);
       try {
         const data = await fetchInitialData(mode, url);
-        setPlayers(data.players);
-        setDailyRecords(data.daily_records);
-        setGameDetails(data.game_details);
-        setRules(parseSettingsRowsToRuleConfig(data.settings));
-
-        if (restoreDraftOnLoad) {
-          clearEditSessionDraft();
-          const newDraft = getNewSessionDraft();
-          if (newDraft) {
-            setActiveDraft(newDraft);
-            setView('scoreboard');
-            return;
-          }
-        }
-        setView('top');
+        applyFetchedData(data, mode, url, restoreDraftOnLoad);
       } catch (err) {
         setBootError(
           err instanceof Error
@@ -88,49 +110,67 @@ export default function App() {
         setLoading(false);
       }
     },
-    []
+    [applyFetchedData]
   );
 
-  useEffect(() => {
-    const queryResult = applyQueryGasUrlOnStartup();
-    if (queryResult.error) {
-      setQueryNotice(queryResult.error);
-    }
-    const mode = getStorageMode();
-    const savedUrl = getSavedGasUrl();
-    setModeState(mode);
-    setGasUrlState(savedUrl);
+  const runStartup = useCallback(() => {
+    setLoading(true);
+    setBootError(null);
+    try {
+      const queryResult = applyQueryGasUrlOnStartup();
+      if (queryResult.error) {
+        setQueryNotice(queryResult.error);
+      }
+      const mode = getStorageMode();
+      const savedUrl = getSavedGasUrl();
+      setModeState(mode);
+      setGasUrlState(savedUrl);
 
-    if (!mode || (mode === 'gas' && !savedUrl)) {
+      if (!mode || (mode === 'gas' && !savedUrl)) {
+        setLoading(false);
+        setView('connection');
+        return;
+      }
+
+      void loadData(mode, savedUrl, true);
+    } catch (err) {
+      setBootError(
+        err instanceof Error
+          ? err.message
+          : 'ブラウザの保存領域（localStorage）へのアクセスに失敗しました。プライベートブラウズ設定や権限を確認してください。'
+      );
       setLoading(false);
-      setView('connection');
-      return;
     }
-
-    void loadData(mode, savedUrl, true);
   }, [loadData]);
 
+  useEffect(() => {
+    runStartup();
+  }, [runStartup]);
+
   const handleSaveGasConnection = async (nextUrl: string) => {
-    const prevUrl = getSavedGasUrl();
-    if (prevUrl !== nextUrl) {
-      clearNewSessionDraft();
+    const trimmedUrl = nextUrl.trim();
+    const data = await fetchInitialData('gas', trimmedUrl);
+
+    if (storageMode === 'gas' && gasUrl !== trimmedUrl) {
       clearEditSessionDraft();
-      setActiveDraft(null);
     }
-    setSavedGasUrl(nextUrl);
-    setGasUrlState(nextUrl);
+    setSavedGasUrl(trimmedUrl);
+    setGasUrlState(trimmedUrl);
     setModeState('gas');
     setQueryNotice(null);
-    syncGasUrlToAddressBar(nextUrl);
-    await loadData('gas', nextUrl, true);
+    setDraftNotice(null);
+    syncGasUrlToAddressBar(trimmedUrl);
+    applyFetchedData(data, 'gas', trimmedUrl, true);
   };
 
   const handleUseLocalMode = async () => {
+    const data = await fetchInitialData('local', '');
     setStorageMode('local');
     setModeState('local');
     setQueryNotice(null);
+    setDraftNotice(null);
     clearGasUrlFromAddressBar();
-    await loadData('local', '', true);
+    applyFetchedData(data, 'local', '', true);
   };
 
   const handleSaveRules = async (nextRules: RuleConfig) => {
@@ -150,44 +190,124 @@ export default function App() {
   };
 
   const handleStartSession = (draft: SessionDraft) => {
-    saveNewSessionDraft(draft);
-    setActiveDraft(draft);
+    if (!storageMode) {
+      setActiveDraft(draft);
+      setView('scoreboard');
+      return;
+    }
+    const result = saveNewSessionDraft(draft, { mode: storageMode, gasUrl });
+    setDraftNotice(result.error ?? result.conflictWarning ?? null);
+    setActiveDraft(result.draft);
     setView('scoreboard');
   };
 
   const handleUpdateDraft = (nextDraft: SessionDraft) => {
-    setActiveDraft(nextDraft);
-    if (nextDraft.mode === 'new') {
-      saveNewSessionDraft(nextDraft);
+    if (nextDraft.mode === 'new' && storageMode) {
+      const result = saveNewSessionDraft(nextDraft, {
+        mode: storageMode,
+        gasUrl,
+      });
+      setDraftNotice(result.error ?? result.conflictWarning ?? null);
+      setActiveDraft(result.draft);
+    } else {
+      setActiveDraft(nextDraft);
     }
   };
 
-  const handleFinalizeSession = async (draft: SessionDraft) => {
+  const applyLocalSessionWrite = useCallback(
+    (payload: {
+      session_id: string;
+      daily_records: DailyRecord[];
+      game_details: GameDetail[];
+    }) => {
+      const filteredDaily = payload.daily_records.filter(
+        (r) => !(r.game_count === 0 && r.chip_diff === 0)
+      );
+      setDailyRecords((prev) => [
+        ...prev.filter((r) => r.session_id !== payload.session_id),
+        ...filteredDaily,
+      ]);
+      setGameDetails((prev) => [
+        ...prev.filter((g) => g.session_id !== payload.session_id),
+        ...payload.game_details,
+      ]);
+    },
+    []
+  );
+
+  const handleFinalizeSession = async (
+    draft: SessionDraft,
+    options?: { forceOverwrite?: boolean }
+  ): Promise<{ conflict?: boolean; message?: string } | void> => {
     if (!storageMode) return;
     const payload = buildSessionSavePayload(draft, players);
-    if (draft.mode === 'edit') {
+    let prefetchedData: InitialDataPayload | null = null;
+
+    if (draft.mode === 'edit' || options?.forceOverwrite) {
       await updateSessionApi(storageMode, gasUrl, payload);
-      clearEditSessionDraft();
+      if (draft.mode === 'edit') {
+        clearEditSessionDraft();
+      } else {
+        clearNewSessionDraft({
+          sessionId: draft.session_id,
+          revision: draft.revision,
+          target: { mode: storageMode, gasUrl },
+        });
+      }
     } else {
-      await saveSessionApi(storageMode, gasUrl, payload);
-      clearNewSessionDraft();
+      const res = await saveSessionApi(storageMode, gasUrl, payload);
+      if (res.skipped) {
+        const latest = await fetchInitialData(storageMode, gasUrl);
+        if (!doesSessionMatchSavedData(latest, payload)) {
+          return {
+            conflict: true,
+            message:
+              '同じ対局IDのデータがすでに保存されており、今回の内容と一致しません。\n別タブでの保存、または前回の不完全な保存が残っている可能性があります。\n\n下書きは保持されています。今回の入力内容で上書き更新しますか？',
+          };
+        }
+        prefetchedData = latest;
+      }
+      clearNewSessionDraft({
+        sessionId: draft.session_id,
+        revision: draft.revision,
+        target: { mode: storageMode, gasUrl },
+      });
     }
-    const refreshed = await fetchInitialData(storageMode, gasUrl);
-    setPlayers(refreshed.players);
-    setDailyRecords(refreshed.daily_records);
-    setGameDetails(refreshed.game_details);
-    setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
+
+    setDraftNotice(null);
+    applyLocalSessionWrite(payload);
     setActiveDraft(null);
     setView(draft.mode === 'edit' ? 'history' : 'top');
+
+    try {
+      const refreshed =
+        prefetchedData ?? (await fetchInitialData(storageMode, gasUrl));
+      setPlayers(refreshed.players);
+      setDailyRecords(refreshed.daily_records);
+      setGameDetails(refreshed.game_details);
+      setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
+      setSyncNotice(null);
+    } catch {
+      setSyncNotice(
+        '対局データの保存は完了しましたが、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。'
+      );
+    }
   };
 
   const handleDiscardDraft = () => {
+    setDraftNotice(null);
     if (activeDraft?.mode === 'edit') {
       clearEditSessionDraft();
       setActiveDraft(null);
       setView('history');
     } else {
-      clearNewSessionDraft();
+      if (activeDraft && storageMode) {
+        clearNewSessionDraft({
+          sessionId: activeDraft.session_id,
+          revision: activeDraft.revision,
+          target: { mode: storageMode, gasUrl },
+        });
+      }
       setActiveDraft(null);
       setView('top');
     }
@@ -216,13 +336,45 @@ export default function App() {
     if (!storageMode) return;
     await deleteSessionApi(storageMode, gasUrl, sessionId);
     clearEditSessionDraft();
-    const refreshed = await fetchInitialData(storageMode, gasUrl);
-    setPlayers(refreshed.players);
-    setDailyRecords(refreshed.daily_records);
-    setGameDetails(refreshed.game_details);
-    setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
+
+    setDailyRecords((prev) => prev.filter((r) => r.session_id !== sessionId));
+    setGameDetails((prev) => prev.filter((g) => g.session_id !== sessionId));
     setActiveDraft(null);
     setView('history');
+
+    try {
+      const refreshed = await fetchInitialData(storageMode, gasUrl);
+      setPlayers(refreshed.players);
+      setDailyRecords(refreshed.daily_records);
+      setGameDetails(refreshed.game_details);
+      setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
+      setSyncNotice(null);
+    } catch {
+      setSyncNotice(
+        '対局データの削除は完了しましたが、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。'
+      );
+    }
+  };
+
+  const handleRetrySync = async () => {
+    if (!storageMode || syncing) return;
+    setSyncing(true);
+    try {
+      const refreshed = await fetchInitialData(storageMode, gasUrl);
+      setPlayers(refreshed.players);
+      setDailyRecords(refreshed.daily_records);
+      setGameDetails(refreshed.game_details);
+      setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
+      setSyncNotice(null);
+    } catch (err) {
+      setSyncNotice(
+        err instanceof Error
+          ? `最新一覧の再取得に失敗しました: ${err.message}`
+          : '最新一覧の再取得に失敗しました。通信状況を確認して再度「再同期」を押してください。'
+      );
+    } finally {
+      setSyncing(false);
+    }
   };
 
   const activePlayerCount = useMemo(
@@ -287,6 +439,64 @@ export default function App() {
           </div>
         )}
 
+        {draftNotice && (
+          <div
+            className="mb-3 rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-medium flex items-center justify-between gap-3 shrink-0"
+            style={{
+              backgroundColor: 'var(--color-warning-soft)',
+              borderColor: '#fde68a',
+              color: 'var(--color-warning)',
+            }}
+            role="status"
+          >
+            <span>{draftNotice}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              aria-label="通知を閉じる"
+              onClick={() => setDraftNotice(null)}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
+        {syncNotice && (
+          <div
+            className="mb-3 rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-medium flex flex-wrap items-center justify-between gap-2.5 shrink-0"
+            style={{
+              backgroundColor: 'var(--color-warning-soft)',
+              borderColor: '#fde68a',
+              color: 'var(--color-warning)',
+            }}
+            role="status"
+          >
+            <span className="flex-1 min-w-[200px]">{syncNotice}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                className="btn btn-secondary text-xs px-3"
+                disabled={syncing}
+                onClick={() => void handleRetrySync()}
+              >
+                <RefreshCw
+                  size={14}
+                  className={syncing ? 'animate-spin' : ''}
+                />
+                <span>{syncing ? '同期中...' : '再同期'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                aria-label="通知を閉じる"
+                onClick={() => setSyncNotice(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {loading ? (
           <div className="surface-card p-10 text-center flex flex-col items-center justify-center gap-3 my-auto">
             <RefreshCw
@@ -316,16 +526,18 @@ export default function App() {
               {bootError}
             </p>
             <div className="mt-5 flex flex-wrap items-center gap-3">
-              {storageMode && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void loadData(storageMode, gasUrl, true)}
-                >
-                  <RefreshCw size={16} />
-                  <span>再試行</span>
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() =>
+                  storageMode
+                    ? void loadData(storageMode, gasUrl, true)
+                    : runStartup()
+                }
+              >
+                <RefreshCw size={16} />
+                <span>再試行</span>
+              </button>
               <button
                 type="button"
                 className="btn btn-secondary"
