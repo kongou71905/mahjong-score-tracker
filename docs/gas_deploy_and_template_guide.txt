@@ -134,7 +134,11 @@ function doPost(e) {
 
       throw new Error('未対応のアクションです: ' + action);
     } finally {
-      lock.releaseLock();
+      try {
+        SpreadsheetApp.flush();
+      } finally {
+        lock.releaseLock();
+      }
     }
   } catch (err) {
     return jsonResponse_({
