@@ -1,10 +1,16 @@
-# .coderabbit.yaml
-language: ja
+language: ja-JP
+tone_instructions: ""
+early_access: false
+inheritance: false
 reviews:
   profile: chill
+  path_instructions: []
+  path_filters:
+  - "!**/docs/**"
+  - "!**/.github/**"
   auto_review:
     enabled: true
     drafts: false
-path_filters:
-  - "!**/docs/**"
-  - "!**/.github/**"
+chat:
+  auto_reply: true
+knowledge_base: {}
