@@ -1,25 +1,7 @@
 # .coderabbit.yaml
 language: ja
 reviews:
-  profile: chill
-  request_changes_workflow: false
-  high_level_summary: true
-  poem: false
-  review_status: true
-  collapse_walkthrough: false
-  path_filters:
-  path_instructions:
-    - path: "**/*.ts"
-      instructions: |
-        TypeScriptのコードを確認してください。
-        型安全性、非同期処理のエラーハンドリング、パフォーマンス上の問題を重点的にチェックしてください。
-    - path: "app/api/**"
-      instructions: |
-        APIルートのセキュリティを確認してください。
-        入力バリデーション、認証・認可のチェック、SQLインジェクションやXSSのリスクを特に注意してください。
-    - path: "docs/TEST_PLAN.md"
-      instructions: |
-        テストの網羅性を確認してください。
-        エッジケース、境界値、エラーケースがテストされているかチェックしてください。
-chat:
-  auto_reply: true
+  profile: default
+  auto_review:
+    enabled: true
+    drafts: false
