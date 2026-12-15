@@ -1,7 +1,7 @@
 # .coderabbit.yaml
 language: ja
 reviews:
-  profile: default
+  profile: chill
   auto_review:
     enabled: true
     drafts: false
