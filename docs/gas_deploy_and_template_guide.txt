@@ -33,7 +33,7 @@ Google Apps Script（GAS）を設定・Webアプリとして公開（デプロ�
     の間のコードをすべてコピーし、「コード.gs」に貼り付けます。
 
 ===== ここからコピー =====
-const API_VERSION = '1.0';
+const API_VERSION = '1.1';
 
 const SHEET_NAMES = {
   PLAYERS: 'Players',
@@ -67,9 +67,12 @@ function doPost(e) {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
 
     if (action === 'testConnection') {
+      ensureSheetsApiEnabled_();
+      Sheets.Spreadsheets.get(ss.getId(), { fields: 'spreadsheetId' });
       return jsonResponse_({
         status: 'ok',
         apiVersion: API_VERSION,
+        sheetsApiEnabled: true,
       });
     }
 
@@ -78,6 +81,7 @@ function doPost(e) {
     lock.waitLock(30000);
     try {
       if (action === 'getInitialData') {
+        ensureSheetsApiEnabled_();
         const data = getInitialData_(ss);
         return jsonResponse_({
           status: 'ok',
@@ -153,6 +157,14 @@ function jsonResponse_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
     ContentService.MimeType.JSON
   );
+}
+
+function ensureSheetsApiEnabled_() {
+  if (typeof Sheets === 'undefined' || !Sheets.Spreadsheets) {
+    throw new Error(
+      'Google Sheets API サービスが有効になっていません。Apps Script エディタの「サービス ＋」から「Google Sheets API」（識別子: Sheets）を追加し、新バージョンとして再デプロイしてください。'
+    );
+  }
 }
 
 function getSheetOrThrow_(ss, name) {
@@ -599,6 +611,134 @@ function saveSession_(ss, payload) {
   return false;
 }
 
+function normalizeRuleSnapshotJson_(rawStr) {
+  const str = String(rawStr || '').trim();
+  if (!str) return '';
+  try {
+    const parsed = JSON.parse(str);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return str;
+    }
+    const sorted = {};
+    Object.keys(parsed)
+      .sort()
+      .forEach((k) => {
+        sorted[k] = String(parsed[k]);
+      });
+    return JSON.stringify(sorted);
+  } catch (e) {
+    return str;
+  }
+}
+
+function readCurrentSessionSnapshot_(ss, dailySheet, detailsSheet, sessionId) {
+  const tz = ss.getSpreadsheetTimeZone();
+  const target = String(sessionId || '');
+
+  const daily_records = getDataRows_(dailySheet)
+    .filter((r) => String(r[0] || '') === target)
+    .map((r) => ({
+      session_id: String(r[0]),
+      date: formatDateCell_(r[1], tz),
+      player_id: String(r[2] || ''),
+      player_name: String(r[3] || ''),
+      game_count: Number(r[4]) || 0,
+      chip_diff: Number(r[5]) || 0,
+      chip_point: Number(r[6]) || 0,
+      total_point: Number(r[7]) || 0,
+      rule_snapshot: String(r[8] || ''),
+    }));
+
+  const game_details = getDataRows_(detailsSheet)
+    .filter((r) => String(r[0] || '') === target)
+    .map((r) => ({
+      session_id: String(r[0]),
+      date: formatDateCell_(r[1], tz),
+      game_number: Number(r[2]) || 0,
+      player_id: String(r[3] || ''),
+      player_name: String(r[4] || ''),
+      wind: String(r[5] || ''),
+      raw_score: Number(r[6]) || 0,
+      rank: Number(r[7]) || 0,
+      is_tobi: toBoolean_(r[8]),
+      tobi_count: Number(r[9]) || 0,
+      is_yakitori: toBoolean_(r[10]),
+      final_point: Number(r[11]) || 0,
+    }));
+
+  return { daily_records, game_details };
+}
+
+function areSessionSnapshotsEqual_(expected, actual) {
+  const windOrder = { 東: 0, 南: 1, 西: 2, 北: 3 };
+  const filterDaily = (list) =>
+    (list || [])
+      .filter((r) => !(Number(r.game_count) === 0 && Number(r.chip_diff) === 0))
+      .slice()
+      .sort((a, b) =>
+        String(a.player_id || '').localeCompare(String(b.player_id || ''))
+      );
+
+  const expDaily = filterDaily(expected.daily_records);
+  const actDaily = filterDaily(actual.daily_records);
+  if (expDaily.length !== actDaily.length) return false;
+
+  for (let i = 0; i < expDaily.length; i++) {
+    const exp = expDaily[i];
+    const act = actDaily[i];
+    if (
+      String(exp.session_id || '') !== String(act.session_id || '') ||
+      String(exp.date || '') !== String(act.date || '') ||
+      String(exp.player_id || '') !== String(act.player_id || '') ||
+      Number(exp.game_count) !== Number(act.game_count) ||
+      Number(exp.chip_diff) !== Number(act.chip_diff) ||
+      Number(exp.chip_point) !== Number(act.chip_point) ||
+      Number(exp.total_point) !== Number(act.total_point) ||
+      normalizeRuleSnapshotJson_(exp.rule_snapshot) !==
+        normalizeRuleSnapshotJson_(act.rule_snapshot)
+    ) {
+      return false;
+    }
+  }
+
+  const sortDetails = (list) =>
+    (list || []).slice().sort((a, b) => {
+      const gDiff = (Number(a.game_number) || 0) - (Number(b.game_number) || 0);
+      if (gDiff !== 0) return gDiff;
+      const wDiff =
+        (windOrder[String(a.wind || '')] ?? 99) -
+        (windOrder[String(b.wind || '')] ?? 99);
+      if (wDiff !== 0) return wDiff;
+      return String(a.player_id || '').localeCompare(String(b.player_id || ''));
+    });
+
+  const expDetails = sortDetails(expected.game_details);
+  const actDetails = sortDetails(actual.game_details);
+  if (expDetails.length !== actDetails.length) return false;
+
+  for (let i = 0; i < expDetails.length; i++) {
+    const exp = expDetails[i];
+    const act = actDetails[i];
+    if (
+      String(exp.session_id || '') !== String(act.session_id || '') ||
+      String(exp.date || '') !== String(act.date || '') ||
+      Number(exp.game_number) !== Number(act.game_number) ||
+      String(exp.player_id || '') !== String(act.player_id || '') ||
+      String(exp.wind || '') !== String(act.wind || '') ||
+      Number(exp.raw_score) !== Number(act.raw_score) ||
+      Number(exp.rank) !== Number(act.rank) ||
+      toBoolean_(exp.is_tobi) !== toBoolean_(act.is_tobi) ||
+      Number(exp.tobi_count) !== Number(act.tobi_count) ||
+      toBoolean_(exp.is_yakitori) !== toBoolean_(act.is_yakitori) ||
+      Number(exp.final_point) !== Number(act.final_point)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function updateSession_(ss, payload) {
   const sessionId = String(payload.session_id || '').trim();
   if (!sessionId) {
@@ -613,6 +753,20 @@ function updateSession_(ss, payload) {
     throw new Error(
       '対象の対局データはすでに削除されているため更新できません。過去データ画面を再読込してください。'
     );
+  }
+
+  if (payload.expected_snapshot) {
+    const currentSnapshot = readCurrentSessionSnapshot_(
+      ss,
+      dailySheet,
+      detailsSheet,
+      sessionId
+    );
+    if (!areSessionSnapshotsEqual_(payload.expected_snapshot, currentSnapshot)) {
+      throw new Error(
+        '他の端末または別タブによってこの対局データがすでに更新されています。過去データ画面を再読込して最新内容を確認してください。'
+      );
+    }
   }
 
   const requests = []
@@ -660,7 +814,7 @@ function deleteSession_(ss, sessionId) {
     「ウェブアプリ」を選択します。
 
 (3) 各項目を以下のように設定します（★重要）。
-    ・説明　　　　　　　：v1.0 初回デプロイ（任意）
+    ・説明　　　　　　　：v1.1 初回デプロイ（任意）
     ・次のユーザーとして実行：自分
     ・アクセスできるユーザー：全員
       ※「全員（Googleアカウント保有者のみ）」や「自分のみ」にすると、
@@ -690,7 +844,7 @@ function deleteSession_(ss, sessionId) {
     GAS WebアプリURL（末尾 /exec）を貼り付けます。
 
 (2) 「接続テスト」ボタンを押し、
-    「接続テスト成功（APIバージョン: v1.0）」が表示されることを確認します。
+    「接続テスト成功（APIバージョン: v1.1）」が表示されることを確認します。
 
 (3) 「保存して開始」をクリックすると、スプレッドシートのデータが
     読み込まれ、利用を開始できます。

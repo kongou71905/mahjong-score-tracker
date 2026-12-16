@@ -2,7 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig, type Plugin} from 'vite';
+import {defineConfig, loadEnv, type Plugin} from 'vite';
 
 const BUILD_ONLY_DEPS = new Set([
   'vite',
@@ -140,25 +140,41 @@ function thirdPartyLicensesPlugin(rootDir: string): Plugin {
   };
 }
 
-export default defineConfig(({command}) => {
+export default defineConfig(({command, mode}) => {
   const pkg = JSON.parse(
     fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')
   ) as {version: string};
 
-  const envAllowedHosts = [
-    process.env.APP_URL,
-    ...(process.env.VITE_ALLOWED_HOSTS?.split(',') ?? []),
-  ]
-    .map((entry) => {
-      if (!entry) return '';
-      const trimmed = entry.trim();
-      if (!trimmed) return '';
+  const env = loadEnv(mode, process.cwd(), '');
+  const extractHostname = (entry: string): string => {
+    const trimmed = entry.trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) {
       try {
         return new URL(trimmed).hostname;
       } catch {
-        return trimmed.replace(/^https?:\/\//, '').split('/')[0].split(':')[0];
+        // Fallback below
       }
-    })
+    }
+    const hostWithPort = trimmed
+      .replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
+      .split('/')[0];
+    if (hostWithPort.startsWith('[')) {
+      const endBracket = hostWithPort.indexOf(']');
+      return endBracket !== -1
+        ? hostWithPort.slice(0, endBracket + 1)
+        : hostWithPort;
+    }
+    return hostWithPort.split(':')[0];
+  };
+
+  const rawViteAllowedHosts =
+    env.VITE_ALLOWED_HOSTS ?? process.env.VITE_ALLOWED_HOSTS;
+  const envAllowedHosts = [
+    env.APP_URL ?? process.env.APP_URL,
+    ...(rawViteAllowedHosts?.split(',') ?? []),
+  ]
+    .map((entry) => (entry ? extractHostname(entry) : ''))
     .filter(Boolean);
 
   const allowedHosts = Array.from(
