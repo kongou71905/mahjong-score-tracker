@@ -1,7 +1,11 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
 import { Player } from '../types/mahjong';
 import { formatPoint, normalizeZero } from '../utils/mahjongCalc';
+
+const MIN_CHIP_VALUE = -999;
+const MAX_CHIP_VALUE = 999;
 
 interface ChipModalProps {
   open: boolean;
@@ -27,11 +31,15 @@ export const ChipModal: React.FC<ChipModalProps> = ({
     });
     return map;
   });
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(open, dialogRef, onClose);
 
   if (!open) return null;
 
   const parsedChips: Record<string, number> = {};
   let allValidInt = true;
+  let allInRange = true;
+  let safeCalculation = true;
   let totalDiff = 0;
 
   for (const p of participants) {
@@ -41,23 +49,44 @@ export const ChipModal: React.FC<ChipModalProps> = ({
       parsedChips[p.player_id] = 0;
     } else {
       const val = normalizeZero(Number(raw));
-      parsedChips[p.player_id] = val;
-      totalDiff += val;
+      if (!Number.isSafeInteger(val) || val < MIN_CHIP_VALUE || val > MAX_CHIP_VALUE) {
+        allInRange = false;
+        parsedChips[p.player_id] = 0;
+      } else {
+        const nextTotal = totalDiff + val;
+        const pointVal = val * chipRate;
+        if (!Number.isSafeInteger(nextTotal) || !Number.isSafeInteger(pointVal)) {
+          safeCalculation = false;
+        }
+        parsedChips[p.player_id] = val;
+        totalDiff = nextTotal;
+      }
     }
   }
 
-  const canSave = allValidInt && totalDiff === 0;
+  const canSave =
+    allValidInt &&
+    allInRange &&
+    safeCalculation &&
+    Number.isSafeInteger(totalDiff) &&
+    totalDiff === 0;
 
   const adjustChip = (playerId: string, delta: number) => {
     const cur = parsedChips[playerId] ?? 0;
+    const clamped = Math.max(
+      MIN_CHIP_VALUE,
+      Math.min(MAX_CHIP_VALUE, cur + delta)
+    );
     setChipValues((prev) => ({
       ...prev,
-      [playerId]: String(normalizeZero(cur + delta)),
+      [playerId]: String(normalizeZero(clamped)),
     }));
   };
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-40 flex items-end sm:items-center justify-center sm:p-4"
       style={{ backgroundColor: 'rgba(26, 27, 25, 0.5)' }}
       role="dialog"
@@ -99,8 +128,15 @@ export const ChipModal: React.FC<ChipModalProps> = ({
         <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-2.5">
           {participants.map((p) => {
             const valStr = chipValues[p.player_id] ?? '0';
-            const valid = /^-?\d+$/.test(valStr.trim());
-            const num = valid ? Number(valStr.trim()) : 0;
+            const trimmed = valStr.trim();
+            const validInt = /^-?\d+$/.test(trimmed);
+            const rawNum = validInt ? Number(trimmed) : 0;
+            const inRange =
+              validInt &&
+              Number.isSafeInteger(rawNum) &&
+              rawNum >= MIN_CHIP_VALUE &&
+              rawNum <= MAX_CHIP_VALUE;
+            const num = inRange ? rawNum : 0;
             const pt = normalizeZero(num * chipRate);
 
             return (
@@ -143,6 +179,8 @@ export const ChipModal: React.FC<ChipModalProps> = ({
                   <input
                     type="number"
                     inputMode="numeric"
+                    min={MIN_CHIP_VALUE}
+                    max={MAX_CHIP_VALUE}
                     className="input-field w-20 text-center font-bold tabular-nums"
                     value={valStr}
                     onChange={(e) =>
@@ -188,9 +226,13 @@ export const ChipModal: React.FC<ChipModalProps> = ({
           >
             {!allValidInt
               ? '整数を入力してください'
-              : totalDiff === 0
-                ? '合計: 0枚（保存可能）'
-                : `合計: ${formatPoint(totalDiff)}枚（0枚にしてください）`}
+              : !allInRange
+                ? `各チップは ${MIN_CHIP_VALUE} 〜 ${MAX_CHIP_VALUE} の範囲で入力してください`
+                : !safeCalculation
+                  ? '合計または換算ポイントが計算可能範囲を超えています'
+                  : totalDiff === 0
+                    ? '合計: 0枚（保存可能）'
+                    : `合計: ${formatPoint(totalDiff)}枚（0枚にしてください）`}
           </div>
           <div className="flex items-center gap-2.5">
             <button

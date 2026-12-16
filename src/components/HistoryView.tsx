@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Calendar, X } from 'lucide-react';
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
 import { usePinchTableScale } from '../hooks/usePinchTableScale';
 import {
   DailyRecord,
@@ -42,6 +43,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 }) => {
   const [selectedPeriod, setSelectedPeriod] = useState<string>('ALL');
   const [periodModalOpen, setPeriodModalOpen] = useState(false);
+  const periodDialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(periodModalOpen, periodDialogRef, () =>
+    setPeriodModalOpen(false)
+  );
   const { tableScale, setTableScale, tableWrapRef } = usePinchTableScale();
 
   const availableYears = useMemo(() => {
@@ -368,15 +373,25 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   className="cursor-pointer hover:bg-[#faf9f5] transition-colors"
                 >
                   <th className="sticky-col">
-                    <div className="tabular-nums history-date-label font-bold whitespace-nowrap">
-                      {row.date}
-                    </div>
-                    <div
-                      className="history-count-label font-normal tabular-nums"
-                      style={{ color: 'var(--color-text-muted)' }}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenSessionView(row);
+                      }}
+                      className="w-full text-left cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)]"
+                      aria-label={`${row.date}（${row.gameCount}戦）の詳細を表示`}
                     >
-                      {row.gameCount}戦
-                    </div>
+                      <div className="tabular-nums history-date-label font-bold whitespace-nowrap">
+                        {row.date}
+                      </div>
+                      <div
+                        className="history-count-label font-normal tabular-nums"
+                        style={{ color: 'var(--color-text-muted)' }}
+                      >
+                        {row.gameCount}戦
+                      </div>
+                    </button>
                   </th>
                   {visibleColumns.map((p) => {
                     const rec = row.recordsByPlayer.get(p.player_id);
@@ -412,6 +427,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       {/* Period Filter Modal */}
       {periodModalOpen && (
         <div
+          ref={periodDialogRef}
+          tabIndex={-1}
           className="fixed inset-0 z-40 flex items-center justify-center p-4"
           style={{ backgroundColor: 'rgba(26, 27, 25, 0.5)' }}
           role="dialog"

@@ -242,6 +242,7 @@ export const RuleSettingsView: React.FC<RuleSettingsViewProps> = ({
               ] as const
             ).map((item) => {
               const enabled = form[item.key] === 'true';
+              const labelId = `rule-switch-label-${item.key}`;
               return (
                 <div
                   key={item.key}
@@ -249,7 +250,9 @@ export const RuleSettingsView: React.FC<RuleSettingsViewProps> = ({
                   style={{ borderColor: 'var(--color-border)' }}
                 >
                   <div>
-                    <div className="text-sm font-semibold">{item.title}</div>
+                    <div id={labelId} className="text-sm font-semibold">
+                      {item.title}
+                    </div>
                     <div
                       className="text-xs mt-0.5"
                       style={{ color: 'var(--color-text-secondary)' }}
@@ -261,6 +264,7 @@ export const RuleSettingsView: React.FC<RuleSettingsViewProps> = ({
                     type="button"
                     role="switch"
                     aria-checked={enabled}
+                    aria-labelledby={labelId}
                     onClick={() => handleToggle(item.key)}
                     className="btn min-w-[84px] h-10 px-3 text-xs"
                     style={{

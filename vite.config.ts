@@ -145,6 +145,26 @@ export default defineConfig(({command}) => {
     fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')
   ) as {version: string};
 
+  const envAllowedHosts = [
+    process.env.APP_URL,
+    ...(process.env.VITE_ALLOWED_HOSTS?.split(',') ?? []),
+  ]
+    .map((entry) => {
+      if (!entry) return '';
+      const trimmed = entry.trim();
+      if (!trimmed) return '';
+      try {
+        return new URL(trimmed).hostname;
+      } catch {
+        return trimmed.replace(/^https?:\/\//, '').split('/')[0].split(':')[0];
+      }
+    })
+    .filter(Boolean);
+
+  const allowedHosts = Array.from(
+    new Set(['localhost', '127.0.0.1', '.run.app', ...envAllowedHosts])
+  );
+
   return {
     base: command === 'build' ? './' : '/',
     define: {
@@ -179,7 +199,7 @@ export default defineConfig(({command}) => {
       },
     },
     server: {
-      allowedHosts: true,
+      allowedHosts,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

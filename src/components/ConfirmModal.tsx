@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useId, useRef } from 'react';
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
 
 interface ConfirmModalProps {
   open: boolean;
@@ -23,19 +24,25 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   onConfirm,
   onCancel,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useDialogFocusTrap(open, dialogRef, onCancel);
+
   if (!open) return null;
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: 'rgba(26, 27, 25, 0.45)' }}
       role="dialog"
       aria-modal="true"
-      aria-labelledby="confirm-modal-title"
+      aria-labelledby={titleId}
     >
       <div className="surface-card w-full max-w-md p-6 shadow-xl">
         <h3
-          id="confirm-modal-title"
+          id={titleId}
           className="text-lg font-bold"
           style={{ color: 'var(--color-text)' }}
         >

@@ -35,7 +35,10 @@ interface ScoreboardViewProps {
   onUpdateDraft: (nextDraft: SessionDraft) => void;
   onEnterEditMode: () => void;
   onBackFromView: () => void;
-  onFinalizeSession: (draft: SessionDraft) => Promise<void>;
+  onFinalizeSession: (
+    draft: SessionDraft,
+    options?: { forceOverwrite?: boolean }
+  ) => Promise<{ conflict?: boolean; message?: string } | void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onDiscardDraft: () => void;
 }
@@ -58,6 +61,9 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [confirmDeleteSessionOpen, setConfirmDeleteSessionOpen] =
     useState(false);
+  const [confirmConflictMessage, setConfirmConflictMessage] = useState<
+    string | null
+  >(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const { tableScale, setTableScale, tableWrapRef } = usePinchTableScale();
@@ -192,14 +198,38 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
     if (saving) return;
     setSaving(true);
     try {
-      await onFinalizeSession(draft);
+      const result = await onFinalizeSession(draft);
       setConfirmSaveOpen(false);
+      if (result?.conflict) {
+        setConfirmConflictMessage(
+          result.message ??
+            '同じ対局IDのデータがすでに保存されており、今回の内容と一致しません。\n下書きは保持されています。今回の内容で上書き更新しますか？'
+        );
+      }
     } catch (err) {
       setConfirmSaveOpen(false);
       setNoticeMessage(
         err instanceof Error
           ? err.message
           : '保存に失敗しました。通信状況を確認して再度お試しください。'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmForceOverwrite = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await onFinalizeSession(draft, { forceOverwrite: true });
+      setConfirmConflictMessage(null);
+    } catch (err) {
+      setConfirmConflictMessage(null);
+      setNoticeMessage(
+        err instanceof Error
+          ? err.message
+          : '上書き更新に失敗しました。下書きは保持されているため、通信状況を確認して再度お試しください。'
       );
     } finally {
       setSaving(false);
@@ -391,7 +421,21 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
                     }
                   >
                     <th className="sticky-col">
-                      <span className="tabular-nums">第{idx + 1}戦</span>
+                      {isViewMode ? (
+                        <span className="tabular-nums">第{idx + 1}戦</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenEditGame(idx);
+                          }}
+                          className="w-full text-center cursor-pointer rounded hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)] tabular-nums"
+                          aria-label={`第${idx + 1}戦を編集`}
+                        >
+                          第{idx + 1}戦
+                        </button>
+                      )}
                     </th>
                     {participants.map((p) => {
                       const d = detailMap.get(p.player_id);
@@ -718,6 +762,18 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
         onConfirm={handleConfirmDeleteSession}
         onCancel={() => {
           if (!saving) setConfirmDeleteSessionOpen(false);
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(confirmConflictMessage)}
+        title="保存内容の競合"
+        message={confirmConflictMessage ?? ''}
+        confirmLabel={saving ? '更新中...' : '上書き更新する'}
+        cancelLabel="キャンセル（下書き保持）"
+        onConfirm={handleConfirmForceOverwrite}
+        onCancel={() => {
+          if (!saving) setConfirmConflictMessage(null);
         }}
       />
 
