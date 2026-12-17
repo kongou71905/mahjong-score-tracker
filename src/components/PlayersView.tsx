@@ -117,7 +117,6 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={busy}
             onClick={onBack}
           >
             戻る

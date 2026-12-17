@@ -93,6 +93,27 @@ function doPost(e) {
         });
       }
 
+      if (action === 'updateSession') {
+        throw new Error(
+          '旧バージョンのアプリからの更新は競合保護のため許可されていません。ページを再読み込みして最新版（v2.0）をご利用ください。'
+        );
+      }
+
+      const isWriteAction =
+        action === 'saveSettings' ||
+        action === 'savePlayers' ||
+        action === 'saveSession' ||
+        action === 'updateSessionChecked' ||
+        action === 'deleteSession';
+
+      if (isWriteAction && !isCompatibleClientVersion_(req.clientApiVersion)) {
+        throw new Error(
+          'アプリのバージョンが古いため書き込みを拒否しました（サーバー要求: v' +
+            API_VERSION +
+            '）。ページを再読み込みして最新版をご利用ください。'
+        );
+      }
+
       if (action === 'saveSettings') {
         const settings = saveSettings_(ss, req.settings || []);
         return jsonResponse_({
@@ -118,12 +139,6 @@ function doPost(e) {
           apiVersion: API_VERSION,
           skipped: skipped,
         });
-      }
-
-      if (action === 'updateSession') {
-        throw new Error(
-          '旧バージョンのアプリからの更新は競合保護のため許可されていません。ページを再読み込みして最新版（v2.0）をご利用ください。'
-        );
       }
 
       if (action === 'updateSessionChecked') {
@@ -157,6 +172,15 @@ function doPost(e) {
       message: err && err.message ? err.message : String(err),
     });
   }
+}
+
+function isCompatibleClientVersion_(clientVersion) {
+  if (!clientVersion || typeof clientVersion !== 'string') return false;
+  const parts = clientVersion.trim().split('.');
+  const major = Number(parts[0]);
+  const minor = parts.length > 1 ? Number(parts[1]) : 0;
+  const reqMajor = Number(API_VERSION.split('.')[0]);
+  return !Number.isNaN(major) && !Number.isNaN(minor) && major === reqMajor;
 }
 
 function jsonResponse_(obj) {

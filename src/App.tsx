@@ -196,13 +196,13 @@ export default function App() {
     const data = await fetchInitialData('gas', trimmedUrl);
     if (connectionGenerationRef.current !== connGen) return;
 
+    setSavedGasUrl(trimmedUrl);
     if (storageMode === 'gas' && gasUrl !== trimmedUrl) {
       clearEditSessionDraft();
     }
     ++fetchGenerationRef.current;
     ++loadRequestRef.current;
     ++syncRequestRef.current;
-    setSavedGasUrl(trimmedUrl);
     activeTargetRef.current = { mode: 'gas', gasUrl: trimmedUrl };
     setGasUrlState(trimmedUrl);
     setModeState('gas');
@@ -220,10 +220,10 @@ export default function App() {
     const data = await fetchInitialData('local', '');
     if (connectionGenerationRef.current !== connGen) return;
 
+    setStorageMode('local');
     ++fetchGenerationRef.current;
     ++loadRequestRef.current;
     ++syncRequestRef.current;
-    setStorageMode('local');
     activeTargetRef.current = { mode: 'local', gasUrl: '' };
     setModeState('local');
     setLoading(false);
