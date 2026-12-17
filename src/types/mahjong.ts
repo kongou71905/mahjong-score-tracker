@@ -70,6 +70,11 @@ export interface DraftGame {
   details: GameDetail[];
 }
 
+export interface SessionSnapshot {
+  daily_records: DailyRecord[];
+  game_details: GameDetail[];
+}
+
 export interface SessionDraft {
   mode: 'new' | 'edit' | 'view';
   session_id: string;
@@ -79,6 +84,7 @@ export interface SessionDraft {
   games: DraftGame[];
   chips: Record<string, number>; // player_id -> chip_diff
   revision?: number;
+  baseline?: SessionSnapshot;
 }
 
 export interface InitialDataPayload {

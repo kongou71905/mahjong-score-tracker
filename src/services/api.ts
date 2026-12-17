@@ -7,6 +7,7 @@ import {
   Player,
   RuleConfig,
   SessionDraft,
+  SessionSnapshot,
   SettingRow,
   StorageMode,
   WINDS,
@@ -21,7 +22,7 @@ import {
   sanitizeRuleConfig,
 } from '../utils/mahjongCalc';
 
-export const REQUIRED_API_VERSION = '1.0';
+export const REQUIRED_API_VERSION = '1.1';
 
 const LS_GAS_URL = 'mj_gas_url';
 const LS_STORAGE_MODE = 'mj_storage_mode';
@@ -86,6 +87,18 @@ export interface SaveDraftResult {
   saved: boolean;
   conflictWarning?: string;
   error?: string;
+}
+
+export interface ClearDraftResult {
+  cleared: boolean;
+  reason:
+    | 'cleared'
+    | 'not_found'
+    | 'mismatch_session'
+    | 'mismatch_target'
+    | 'mismatch_revision'
+    | 'invalid'
+    | 'error';
 }
 
 function normalizeDraftTarget(target: DraftStorageTarget): {
@@ -342,15 +355,22 @@ export function getNewSessionDraft(
 
   const envelope = validatePersistedEnvelope(parsed);
   if (!envelope) {
-    try {
-      localStorage.removeItem(LS_DRAFT_NEW);
-    } catch {
-      // Ignore cleanup error
+    const isUnknownNewerVersion =
+      isPlainObject(parsed) &&
+      typeof parsed.version === 'number' &&
+      parsed.version > 2;
+    if (!isUnknownNewerVersion) {
+      try {
+        localStorage.removeItem(LS_DRAFT_NEW);
+      } catch {
+        // Ignore cleanup error
+      }
     }
     return {
       draft: null,
-      error:
-        '保存されていた未確定の対局データ（下書き）の形式が不正なため復元しませんでした。',
+      error: isUnknownNewerVersion
+        ? '新しいバージョンのアプリで保存された未確定の対局データがあるため復元しませんでした。ページを再読み込みして最新版をご利用ください。'
+        : '保存されていた未確定の対局データ（下書き）の形式が不正なため復元しませんでした。',
     };
   }
 
@@ -419,7 +439,7 @@ export function saveNewSessionDraft(
     };
   } catch {
     return {
-      draft: nextDraft,
+      draft: { ...draft },
       saved: false,
       conflictWarning,
       error:
@@ -432,22 +452,22 @@ export function clearNewSessionDraft(expected?: {
   sessionId: string;
   revision?: number;
   target?: DraftStorageTarget;
-}): void {
+}): ClearDraftResult {
   try {
     if (!expected) {
       localStorage.removeItem(LS_DRAFT_NEW);
-      return;
+      return { cleared: true, reason: 'cleared' };
     }
     const raw = localStorage.getItem(LS_DRAFT_NEW);
-    if (!raw) return;
+    if (!raw) return { cleared: false, reason: 'not_found' };
 
     const parsed = JSON.parse(raw);
     const envelope = validatePersistedEnvelope(parsed);
     if (!envelope) {
-      return;
+      return { cleared: false, reason: 'invalid' };
     }
     if (envelope.session_id !== expected.sessionId) {
-      return;
+      return { cleared: false, reason: 'mismatch_session' };
     }
     if (expected.target) {
       const normalized = normalizeDraftTarget(expected.target);
@@ -455,18 +475,19 @@ export function clearNewSessionDraft(expected?: {
         envelope.storage_mode !== normalized.storage_mode ||
         envelope.gas_url !== normalized.gas_url
       ) {
-        return;
+        return { cleared: false, reason: 'mismatch_target' };
       }
     }
     if (
-      typeof expected.revision === 'number' &&
+      typeof expected.revision !== 'number' ||
       envelope.revision !== expected.revision
     ) {
-      return;
+      return { cleared: false, reason: 'mismatch_revision' };
     }
     localStorage.removeItem(LS_DRAFT_NEW);
+    return { cleared: true, reason: 'cleared' };
   } catch {
-    // Ignore storage cleanup errors
+    return { cleared: false, reason: 'error' };
   }
 }
 
@@ -479,9 +500,8 @@ export function clearEditSessionDraft(): void {
 }
 
 /**
- * Spec 3.3:
- * ?gasUrl=... が付いている場合、既存URLと異なれば警告なしで上書きし、
- * 旧接続先で入力中だった未確定データ（一時バックアップ）を自動削除する。
+ * ?gasUrl=... が付いている場合、接続先URLとGASモードのみ反映する。
+ * 下書きは保存先ごとに復元対象が分離されているため、起動リンク処理では自動削除しない。
  */
 export function applyQueryGasUrlOnStartup(): {
   applied: boolean;
@@ -496,12 +516,6 @@ export function applyQueryGasUrlOnStartup(): {
   const check = validateGasUrl(trimmed);
   if (!check.valid) {
     return { applied: false, error: check.message };
-  }
-  const prevUrl = getSavedGasUrl();
-  const prevMode = getStorageMode();
-  if (prevMode !== 'gas' || prevUrl !== trimmed) {
-    clearNewSessionDraft();
-    clearEditSessionDraft();
   }
   setSavedGasUrl(trimmed);
   return { applied: true };
@@ -772,20 +786,30 @@ export async function saveSessionApi(
   return { skipped: Boolean(res.skipped) };
 }
 
-export function doesSessionMatchSavedData(
-  savedData: InitialDataPayload,
-  payload: {
-    session_id: string;
-    daily_records: DailyRecord[];
-    game_details: GameDetail[];
-  }
+export function extractSessionSnapshot(
+  savedData: Pick<InitialDataPayload, 'daily_records' | 'game_details'>,
+  sessionId: string
+): SessionSnapshot {
+  return {
+    daily_records: savedData.daily_records.filter(
+      (r) => r.session_id === sessionId
+    ),
+    game_details: savedData.game_details.filter(
+      (g) => g.session_id === sessionId
+    ),
+  };
+}
+
+export function areSessionSnapshotsEqual(
+  expected: SessionSnapshot,
+  actual: SessionSnapshot
 ): boolean {
-  const expectedDaily = payload.daily_records
+  const expectedDaily = expected.daily_records
     .filter((r) => !(r.game_count === 0 && r.chip_diff === 0))
     .slice()
     .sort((a, b) => a.player_id.localeCompare(b.player_id));
-  const actualDaily = savedData.daily_records
-    .filter((r) => r.session_id === payload.session_id)
+  const actualDaily = actual.daily_records
+    .filter((r) => !(r.game_count === 0 && r.chip_diff === 0))
     .slice()
     .sort((a, b) => a.player_id.localeCompare(b.player_id));
 
@@ -823,11 +847,8 @@ export function doesSessionMatchSavedData(
     return a.player_id.localeCompare(b.player_id);
   };
 
-  const expectedDetails = payload.game_details.slice().sort(sortDetails);
-  const actualDetails = savedData.game_details
-    .filter((g) => g.session_id === payload.session_id)
-    .slice()
-    .sort(sortDetails);
+  const expectedDetails = expected.game_details.slice().sort(sortDetails);
+  const actualDetails = actual.game_details.slice().sort(sortDetails);
 
   if (expectedDetails.length !== actualDetails.length) {
     return false;
@@ -856,6 +877,24 @@ export function doesSessionMatchSavedData(
   return true;
 }
 
+export function doesSessionMatchSavedData(
+  savedData: InitialDataPayload,
+  payload: {
+    session_id: string;
+    daily_records: DailyRecord[];
+    game_details: GameDetail[];
+  }
+): boolean {
+  const actual = extractSessionSnapshot(savedData, payload.session_id);
+  return areSessionSnapshotsEqual(
+    {
+      daily_records: payload.daily_records,
+      game_details: payload.game_details,
+    },
+    actual
+  );
+}
+
 export async function updateSessionApi(
   mode: StorageMode,
   gasUrl: string,
@@ -863,19 +902,29 @@ export async function updateSessionApi(
     session_id: string;
     daily_records: DailyRecord[];
     game_details: GameDetail[];
-  }
+  },
+  expectedSnapshot?: SessionSnapshot
 ): Promise<void> {
   const filteredDaily = payload.daily_records.filter(
     (r) => !(r.game_count === 0 && r.chip_diff === 0)
   );
   if (mode === 'local') {
     const db = readLocalDb();
-    const exists =
-      db.daily_records.some((r) => r.session_id === payload.session_id) ||
-      db.game_details.some((g) => g.session_id === payload.session_id);
-    if (!exists) {
+    const currentSnapshot = extractSessionSnapshot(db, payload.session_id);
+    if (
+      currentSnapshot.daily_records.length === 0 &&
+      currentSnapshot.game_details.length === 0
+    ) {
       throw new Error(
         '対象の対局データはすでに削除されているため更新できません。過去データ画面を再読込してください。'
+      );
+    }
+    if (
+      expectedSnapshot &&
+      !areSessionSnapshotsEqual(expectedSnapshot, currentSnapshot)
+    ) {
+      throw new Error(
+        '他のタブによってこの対局データがすでに更新されています。過去データ画面を再読込して最新内容を確認してください。'
       );
     }
     db.daily_records = db.daily_records.filter(
@@ -895,6 +944,7 @@ export async function updateSessionApi(
     session_id: payload.session_id,
     daily_records: filteredDaily,
     game_details: payload.game_details,
+    ...(expectedSnapshot ? { expected_snapshot: expectedSnapshot } : {}),
   });
 }
 

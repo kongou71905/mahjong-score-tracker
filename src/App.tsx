@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Settings2, X } from 'lucide-react';
 import { ConnectionView } from './components/ConnectionView';
 import { HistoryView } from './components/HistoryView';
@@ -8,12 +8,14 @@ import { ScoreboardView } from './components/ScoreboardView';
 import { SessionSetupView } from './components/SessionSetupView';
 import { TopView } from './components/TopView';
 import {
+  ClearDraftResult,
   applyQueryGasUrlOnStartup,
   clearEditSessionDraft,
   clearGasUrlFromAddressBar,
   clearNewSessionDraft,
   deleteSessionApi,
   doesSessionMatchSavedData,
+  extractSessionSnapshot,
   fetchInitialData,
   getNewSessionDraft,
   getSavedGasUrl,
@@ -36,6 +38,7 @@ import {
   Player,
   RuleConfig,
   SessionDraft,
+  SessionSnapshot,
   StorageMode,
 } from './types/mahjong';
 import {
@@ -61,6 +64,19 @@ export default function App() {
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncing, setSyncing] = useState<boolean>(false);
+
+  const fetchGenerationRef = useRef<number>(0);
+  const activeTargetRef = useRef<{ mode: StorageMode | null; gasUrl: string }>({
+    mode: null,
+    gasUrl: '',
+  });
+
+  const isCurrentTarget = useCallback(
+    (mode: StorageMode, url: string) =>
+      activeTargetRef.current.mode === mode &&
+      activeTargetRef.current.gasUrl === (mode === 'gas' ? url : ''),
+    []
+  );
 
   const applyFetchedData = useCallback(
     (
@@ -95,25 +111,42 @@ export default function App() {
 
   const loadData = useCallback(
     async (mode: StorageMode, url: string, restoreDraftOnLoad: boolean) => {
+      const normalizedUrl = mode === 'gas' ? url : '';
+      const reqGen = ++fetchGenerationRef.current;
       setLoading(true);
       setBootError(null);
       try {
-        const data = await fetchInitialData(mode, url);
-        applyFetchedData(data, mode, url, restoreDraftOnLoad);
+        const data = await fetchInitialData(mode, normalizedUrl);
+        if (
+          fetchGenerationRef.current !== reqGen ||
+          !isCurrentTarget(mode, normalizedUrl)
+        ) {
+          return;
+        }
+        applyFetchedData(data, mode, normalizedUrl, restoreDraftOnLoad);
       } catch (err) {
+        if (
+          fetchGenerationRef.current !== reqGen ||
+          !isCurrentTarget(mode, normalizedUrl)
+        ) {
+          return;
+        }
         setBootError(
           err instanceof Error
             ? err.message
             : '初期データの読み込みに失敗しました。'
         );
       } finally {
-        setLoading(false);
+        if (fetchGenerationRef.current === reqGen) {
+          setLoading(false);
+        }
       }
     },
-    [applyFetchedData]
+    [applyFetchedData, isCurrentTarget]
   );
 
   const runStartup = useCallback(() => {
+    ++fetchGenerationRef.current;
     setLoading(true);
     setBootError(null);
     try {
@@ -123,6 +156,8 @@ export default function App() {
       }
       const mode = getStorageMode();
       const savedUrl = getSavedGasUrl();
+      const normalizedUrl = mode === 'gas' ? savedUrl : '';
+      activeTargetRef.current = { mode, gasUrl: normalizedUrl };
       setModeState(mode);
       setGasUrlState(savedUrl);
 
@@ -149,14 +184,18 @@ export default function App() {
 
   const handleSaveGasConnection = async (nextUrl: string) => {
     const trimmedUrl = nextUrl.trim();
+    const connGen = ++fetchGenerationRef.current;
     const data = await fetchInitialData('gas', trimmedUrl);
+    if (fetchGenerationRef.current !== connGen) return;
 
     if (storageMode === 'gas' && gasUrl !== trimmedUrl) {
       clearEditSessionDraft();
     }
     setSavedGasUrl(trimmedUrl);
+    activeTargetRef.current = { mode: 'gas', gasUrl: trimmedUrl };
     setGasUrlState(trimmedUrl);
     setModeState('gas');
+    setSyncing(false);
     setQueryNotice(null);
     setDraftNotice(null);
     syncGasUrlToAddressBar(trimmedUrl);
@@ -164,9 +203,14 @@ export default function App() {
   };
 
   const handleUseLocalMode = async () => {
+    const connGen = ++fetchGenerationRef.current;
     const data = await fetchInitialData('local', '');
+    if (fetchGenerationRef.current !== connGen) return;
+
     setStorageMode('local');
+    activeTargetRef.current = { mode: 'local', gasUrl: '' };
     setModeState('local');
+    setSyncing(false);
     setQueryNotice(null);
     setDraftNotice(null);
     clearGasUrlFromAddressBar();
@@ -175,8 +219,12 @@ export default function App() {
 
   const handleSaveRules = async (nextRules: RuleConfig) => {
     if (!storageMode) return;
+    const reqTargetMode = storageMode;
+    const reqTargetUrl = storageMode === 'gas' ? gasUrl : '';
     const rows = ruleConfigToSettingsRows(nextRules);
-    const savedRows = await saveSettingsApi(storageMode, gasUrl, rows);
+    const savedRows = await saveSettingsApi(reqTargetMode, reqTargetUrl, rows);
+    if (!isCurrentTarget(reqTargetMode, reqTargetUrl)) return;
+    ++fetchGenerationRef.current;
     setRules(parseSettingsRowsToRuleConfig(savedRows));
     setView('top');
   };
@@ -185,7 +233,11 @@ export default function App() {
     payload: { player_id: string; name: string; is_active: boolean }[]
   ) => {
     if (!storageMode) return;
-    const updated = await savePlayersApi(storageMode, gasUrl, payload);
+    const reqTargetMode = storageMode;
+    const reqTargetUrl = storageMode === 'gas' ? gasUrl : '';
+    const updated = await savePlayersApi(reqTargetMode, reqTargetUrl, payload);
+    if (!isCurrentTarget(reqTargetMode, reqTargetUrl)) return;
+    ++fetchGenerationRef.current;
     setPlayers(updated);
   };
 
@@ -235,59 +287,104 @@ export default function App() {
     []
   );
 
+  const getDraftClearNotice = (
+    result: ClearDraftResult | null,
+    context: 'finalize' | 'discard'
+  ): string | null => {
+    if (!result || result.cleared || result.reason === 'not_found') {
+      return null;
+    }
+    if (result.reason === 'mismatch_revision') {
+      return context === 'finalize'
+        ? '対局の保存は完了しましたが、別タブで更新された下書きがブラウザに残っているため自動削除しませんでした。必要に応じて別タブ側を確認・破棄してください。'
+        : 'この画面の対局を終了しましたが、別タブで更新された新しい下書きがブラウザに残っているため削除しませんでした。必要に応じて別タブ側を確認・破棄してください。';
+    }
+    if (result.reason === 'error') {
+      return context === 'finalize'
+        ? '対局の保存は完了しましたが、一時バックアップ（下書き）の削除に失敗しました。'
+        : 'この画面の対局を終了しましたが、一時バックアップ（下書き）の削除に失敗しました。';
+    }
+    return null;
+  };
+
   const handleFinalizeSession = async (
     draft: SessionDraft,
-    options?: { forceOverwrite?: boolean }
-  ): Promise<{ conflict?: boolean; message?: string } | void> => {
+    options?: { forceOverwrite?: boolean; expectedBaseline?: SessionSnapshot }
+  ): Promise<{
+    conflict?: boolean;
+    message?: string;
+    conflictBaseline?: SessionSnapshot;
+  } | void> => {
     if (!storageMode) return;
+    const reqMode = storageMode;
+    const reqUrl = storageMode === 'gas' ? gasUrl : '';
     const payload = buildSessionSavePayload(draft, players);
     let prefetchedData: InitialDataPayload | null = null;
+    let clearResult: ClearDraftResult | null = null;
 
     if (draft.mode === 'edit' || options?.forceOverwrite) {
-      await updateSessionApi(storageMode, gasUrl, payload);
+      const expectedBaseline =
+        draft.mode === 'edit' ? draft.baseline : options?.expectedBaseline;
+      await updateSessionApi(reqMode, reqUrl, payload, expectedBaseline);
       if (draft.mode === 'edit') {
         clearEditSessionDraft();
       } else {
-        clearNewSessionDraft({
+        clearResult = clearNewSessionDraft({
           sessionId: draft.session_id,
           revision: draft.revision,
-          target: { mode: storageMode, gasUrl },
+          target: { mode: reqMode, gasUrl: reqUrl },
         });
       }
     } else {
-      const res = await saveSessionApi(storageMode, gasUrl, payload);
+      const res = await saveSessionApi(reqMode, reqUrl, payload);
       if (res.skipped) {
-        const latest = await fetchInitialData(storageMode, gasUrl);
+        const latest = await fetchInitialData(reqMode, reqUrl);
         if (!doesSessionMatchSavedData(latest, payload)) {
           return {
             conflict: true,
             message:
               '同じ対局IDのデータがすでに保存されており、今回の内容と一致しません。\n別タブでの保存、または前回の不完全な保存が残っている可能性があります。\n\n下書きは保持されています。今回の入力内容で上書き更新しますか？',
+            conflictBaseline: extractSessionSnapshot(latest, draft.session_id),
           };
         }
         prefetchedData = latest;
       }
-      clearNewSessionDraft({
+      clearResult = clearNewSessionDraft({
         sessionId: draft.session_id,
         revision: draft.revision,
-        target: { mode: storageMode, gasUrl },
+        target: { mode: reqMode, gasUrl: reqUrl },
       });
     }
 
-    setDraftNotice(null);
+    if (!isCurrentTarget(reqMode, reqUrl)) return;
+
+    setDraftNotice(getDraftClearNotice(clearResult, 'finalize'));
     applyLocalSessionWrite(payload);
     setActiveDraft(null);
     setView(draft.mode === 'edit' ? 'history' : 'top');
 
+    const syncGen = ++fetchGenerationRef.current;
     try {
       const refreshed =
-        prefetchedData ?? (await fetchInitialData(storageMode, gasUrl));
+        prefetchedData ?? (await fetchInitialData(reqMode, reqUrl));
+      if (
+        fetchGenerationRef.current !== syncGen ||
+        !isCurrentTarget(reqMode, reqUrl)
+      ) {
+        return;
+      }
       setPlayers(refreshed.players);
       setDailyRecords(refreshed.daily_records);
       setGameDetails(refreshed.game_details);
       setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
       setSyncNotice(null);
     } catch {
+      if (
+        fetchGenerationRef.current !== syncGen ||
+        !isCurrentTarget(reqMode, reqUrl)
+      ) {
+        return;
+      }
       setSyncNotice(
         '対局データの保存は完了しましたが、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。'
       );
@@ -295,19 +392,21 @@ export default function App() {
   };
 
   const handleDiscardDraft = () => {
-    setDraftNotice(null);
     if (activeDraft?.mode === 'edit') {
       clearEditSessionDraft();
+      setDraftNotice(null);
       setActiveDraft(null);
       setView('history');
     } else {
+      let clearResult: ClearDraftResult | null = null;
       if (activeDraft && storageMode) {
-        clearNewSessionDraft({
+        clearResult = clearNewSessionDraft({
           sessionId: activeDraft.session_id,
           revision: activeDraft.revision,
           target: { mode: storageMode, gasUrl },
         });
       }
+      setDraftNotice(getDraftClearNotice(clearResult, 'discard'));
       setActiveDraft(null);
       setView('top');
     }
@@ -334,22 +433,38 @@ export default function App() {
 
   const handleDeleteHistorySession = async (sessionId: string) => {
     if (!storageMode) return;
-    await deleteSessionApi(storageMode, gasUrl, sessionId);
-    clearEditSessionDraft();
+    const reqMode = storageMode;
+    const reqUrl = storageMode === 'gas' ? gasUrl : '';
+    await deleteSessionApi(reqMode, reqUrl, sessionId);
+    if (!isCurrentTarget(reqMode, reqUrl)) return;
 
+    clearEditSessionDraft();
     setDailyRecords((prev) => prev.filter((r) => r.session_id !== sessionId));
     setGameDetails((prev) => prev.filter((g) => g.session_id !== sessionId));
     setActiveDraft(null);
     setView('history');
 
+    const syncGen = ++fetchGenerationRef.current;
     try {
-      const refreshed = await fetchInitialData(storageMode, gasUrl);
+      const refreshed = await fetchInitialData(reqMode, reqUrl);
+      if (
+        fetchGenerationRef.current !== syncGen ||
+        !isCurrentTarget(reqMode, reqUrl)
+      ) {
+        return;
+      }
       setPlayers(refreshed.players);
       setDailyRecords(refreshed.daily_records);
       setGameDetails(refreshed.game_details);
       setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
       setSyncNotice(null);
     } catch {
+      if (
+        fetchGenerationRef.current !== syncGen ||
+        !isCurrentTarget(reqMode, reqUrl)
+      ) {
+        return;
+      }
       setSyncNotice(
         '対局データの削除は完了しましたが、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。'
       );
@@ -358,22 +473,39 @@ export default function App() {
 
   const handleRetrySync = async () => {
     if (!storageMode || syncing) return;
+    const reqMode = storageMode;
+    const reqUrl = storageMode === 'gas' ? gasUrl : '';
+    const syncGen = ++fetchGenerationRef.current;
     setSyncing(true);
     try {
-      const refreshed = await fetchInitialData(storageMode, gasUrl);
+      const refreshed = await fetchInitialData(reqMode, reqUrl);
+      if (
+        fetchGenerationRef.current !== syncGen ||
+        !isCurrentTarget(reqMode, reqUrl)
+      ) {
+        return;
+      }
       setPlayers(refreshed.players);
       setDailyRecords(refreshed.daily_records);
       setGameDetails(refreshed.game_details);
       setRules(parseSettingsRowsToRuleConfig(refreshed.settings));
       setSyncNotice(null);
     } catch (err) {
+      if (
+        fetchGenerationRef.current !== syncGen ||
+        !isCurrentTarget(reqMode, reqUrl)
+      ) {
+        return;
+      }
       setSyncNotice(
         err instanceof Error
           ? `最新一覧の再取得に失敗しました: ${err.message}`
           : '最新一覧の再取得に失敗しました。通信状況を確認して再度「再同期」を押してください。'
       );
     } finally {
-      setSyncing(false);
+      if (fetchGenerationRef.current === syncGen) {
+        setSyncing(false);
+      }
     }
   };
 

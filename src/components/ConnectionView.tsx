@@ -164,6 +164,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             className="input-field"
             placeholder="https://script.google.com/macros/s/.../exec"
             value={url}
+            disabled={saving}
             onChange={(e) => {
               setUrl(e.target.value);
               setTestResult(null);
@@ -235,6 +236,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             <button
               type="button"
               className="btn btn-ghost ml-auto"
+              disabled={testing || saving}
               onClick={onBack}
             >
               戻る
@@ -261,7 +263,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
           <button
             type="button"
             className="btn btn-secondary shrink-0"
-            disabled={saving}
+            disabled={testing || saving}
             onClick={handleLocalStart}
           >
             ブラウザ保存で開始

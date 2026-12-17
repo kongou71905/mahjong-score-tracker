@@ -223,6 +223,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       rule_snapshot: appliedRules,
       games: draftGames,
       chips,
+      baseline: {
+        daily_records: recs,
+        game_details: details,
+      },
     });
   };
 

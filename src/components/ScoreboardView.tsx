@@ -14,6 +14,7 @@ import {
   GameDetail,
   Player,
   SessionDraft,
+  SessionSnapshot,
 } from '../types/mahjong';
 import {
   formatPoint,
@@ -37,8 +38,12 @@ interface ScoreboardViewProps {
   onBackFromView: () => void;
   onFinalizeSession: (
     draft: SessionDraft,
-    options?: { forceOverwrite?: boolean }
-  ) => Promise<{ conflict?: boolean; message?: string } | void>;
+    options?: { forceOverwrite?: boolean; expectedBaseline?: SessionSnapshot }
+  ) => Promise<{
+    conflict?: boolean;
+    message?: string;
+    conflictBaseline?: SessionSnapshot;
+  } | void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onDiscardDraft: () => void;
 }
@@ -61,9 +66,10 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [confirmDeleteSessionOpen, setConfirmDeleteSessionOpen] =
     useState(false);
-  const [confirmConflictMessage, setConfirmConflictMessage] = useState<
-    string | null
-  >(null);
+  const [confirmConflictState, setConfirmConflictState] = useState<{
+    message: string;
+    baseline?: SessionSnapshot;
+  } | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const { tableScale, setTableScale, tableWrapRef } = usePinchTableScale();
@@ -201,10 +207,12 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
       const result = await onFinalizeSession(draft);
       setConfirmSaveOpen(false);
       if (result?.conflict) {
-        setConfirmConflictMessage(
-          result.message ??
-            '同じ対局IDのデータがすでに保存されており、今回の内容と一致しません。\n下書きは保持されています。今回の内容で上書き更新しますか？'
-        );
+        setConfirmConflictState({
+          message:
+            result.message ??
+            '同じ対局IDのデータがすでに保存されており、今回の内容と一致しません。\n下書きは保持されています。今回の内容で上書き更新しますか？',
+          baseline: result.conflictBaseline,
+        });
       }
     } catch (err) {
       setConfirmSaveOpen(false);
@@ -222,10 +230,13 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
     if (saving) return;
     setSaving(true);
     try {
-      await onFinalizeSession(draft, { forceOverwrite: true });
-      setConfirmConflictMessage(null);
+      await onFinalizeSession(draft, {
+        forceOverwrite: true,
+        expectedBaseline: confirmConflictState?.baseline,
+      });
+      setConfirmConflictState(null);
     } catch (err) {
-      setConfirmConflictMessage(null);
+      setConfirmConflictState(null);
       setNoticeMessage(
         err instanceof Error
           ? err.message
@@ -766,14 +777,14 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
       />
 
       <ConfirmModal
-        open={Boolean(confirmConflictMessage)}
+        open={Boolean(confirmConflictState)}
         title="保存内容の競合"
-        message={confirmConflictMessage ?? ''}
+        message={confirmConflictState?.message ?? ''}
         confirmLabel={saving ? '更新中...' : '上書き更新する'}
         cancelLabel="キャンセル（下書き保持）"
         onConfirm={handleConfirmForceOverwrite}
         onCancel={() => {
-          if (!saving) setConfirmConflictMessage(null);
+          if (!saving) setConfirmConflictState(null);
         }}
       />
 

@@ -37,6 +37,7 @@ export const ChipModal: React.FC<ChipModalProps> = ({
   if (!open) return null;
 
   const parsedChips: Record<string, number> = {};
+  const rawChipIntegers: Record<string, bigint> = {};
   let allValidInt = true;
   let allInRange = true;
   let safeCalculation = true;
@@ -47,7 +48,9 @@ export const ChipModal: React.FC<ChipModalProps> = ({
     if (!/^-?\d+$/.test(raw)) {
       allValidInt = false;
       parsedChips[p.player_id] = 0;
+      rawChipIntegers[p.player_id] = 0n;
     } else {
+      rawChipIntegers[p.player_id] = BigInt(raw);
       const val = normalizeZero(Number(raw));
       if (!Number.isSafeInteger(val) || val < MIN_CHIP_VALUE || val > MAX_CHIP_VALUE) {
         allInRange = false;
@@ -72,14 +75,15 @@ export const ChipModal: React.FC<ChipModalProps> = ({
     totalDiff === 0;
 
   const adjustChip = (playerId: string, delta: number) => {
-    const cur = parsedChips[playerId] ?? 0;
-    const clamped = Math.max(
-      MIN_CHIP_VALUE,
-      Math.min(MAX_CHIP_VALUE, cur + delta)
-    );
+    const cur = rawChipIntegers[playerId] ?? 0n;
+    const next = cur + BigInt(delta);
+    const minVal = BigInt(MIN_CHIP_VALUE);
+    const maxVal = BigInt(MAX_CHIP_VALUE);
+    const clamped =
+      next < minVal ? minVal : next > maxVal ? maxVal : next;
     setChipValues((prev) => ({
       ...prev,
-      [playerId]: String(normalizeZero(clamped)),
+      [playerId]: String(normalizeZero(Number(clamped))),
     }));
   };
 
