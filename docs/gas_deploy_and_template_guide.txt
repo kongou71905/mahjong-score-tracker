@@ -33,7 +33,7 @@ Google Apps Script（GAS）を設定・Webアプリとして公開（デプロ�
     の間のコードをすべてコピーし、「コード.gs」に貼り付けます。
 
 ===== ここからコピー =====
-const API_VERSION = '1.1';
+const API_VERSION = '2.0';
 
 const SHEET_NAMES = {
   PLAYERS: 'Players',
@@ -121,6 +121,12 @@ function doPost(e) {
       }
 
       if (action === 'updateSession') {
+        throw new Error(
+          '旧バージョンのアプリからの更新は競合保護のため許可されていません。ページを再読み込みして最新版（v2.0）をご利用ください。'
+        );
+      }
+
+      if (action === 'updateSessionChecked') {
         updateSession_(ss, req);
         return jsonResponse_({
           status: 'ok',
@@ -755,18 +761,27 @@ function updateSession_(ss, payload) {
     );
   }
 
-  if (payload.expected_snapshot) {
-    const currentSnapshot = readCurrentSessionSnapshot_(
-      ss,
-      dailySheet,
-      detailsSheet,
-      sessionId
+  if (
+    !payload.expected_snapshot ||
+    typeof payload.expected_snapshot !== 'object' ||
+    Array.isArray(payload.expected_snapshot) ||
+    !Array.isArray(payload.expected_snapshot.daily_records) ||
+    !Array.isArray(payload.expected_snapshot.game_details)
+  ) {
+    throw new Error(
+      '更新前の基準スナップショット（expected_snapshot）が不正または未指定です。アプリを再読み込みしてやり直してください。'
     );
-    if (!areSessionSnapshotsEqual_(payload.expected_snapshot, currentSnapshot)) {
-      throw new Error(
-        '他の端末または別タブによってこの対局データがすでに更新されています。過去データ画面を再読込して最新内容を確認してください。'
-      );
-    }
+  }
+  const currentSnapshot = readCurrentSessionSnapshot_(
+    ss,
+    dailySheet,
+    detailsSheet,
+    sessionId
+  );
+  if (!areSessionSnapshotsEqual_(payload.expected_snapshot, currentSnapshot)) {
+    throw new Error(
+      '他の端末または別タブによってこの対局データがすでに更新されています。過去データ画面を再読込して最新内容を確認してください。'
+    );
   }
 
   const requests = []
@@ -814,7 +829,7 @@ function deleteSession_(ss, sessionId) {
     「ウェブアプリ」を選択します。
 
 (3) 各項目を以下のように設定します（★重要）。
-    ・説明　　　　　　　：v1.1 初回デプロイ（任意）
+    ・説明　　　　　　　：v2.0 初回デプロイ（任意）
     ・次のユーザーとして実行：自分
     ・アクセスできるユーザー：全員
       ※「全員（Googleアカウント保有者のみ）」や「自分のみ」にすると、
@@ -844,7 +859,7 @@ function deleteSession_(ss, sessionId) {
     GAS WebアプリURL（末尾 /exec）を貼り付けます。
 
 (2) 「接続テスト」ボタンを押し、
-    「接続テスト成功（APIバージョン: v1.1）」が表示されることを確認します。
+    「接続テスト成功（APIバージョン: v2.0）」が表示されることを確認します。
 
 (3) 「保存して開始」をクリックすると、スプレッドシートのデータが
     読み込まれ、利用を開始できます。

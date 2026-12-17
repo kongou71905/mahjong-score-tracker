@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, Link2, Smartphone } from 'lucide-react';
 import {
   buildShareLink,
@@ -32,6 +32,13 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     message: string;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  const testRequestRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      testRequestRef.current += 1;
+    };
+  }, []);
 
   const urlCheck = useMemo(() => {
     if (!url.trim()) return { valid: false, message: '' };
@@ -39,6 +46,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   }, [url]);
 
   const handleTest = async () => {
+    const reqId = ++testRequestRef.current;
     setTestResult(null);
     const check = validateGasUrl(url);
     if (!check.valid) {
@@ -51,22 +59,28 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     setTesting(true);
     try {
       const res = await testGasConnection(url);
+      if (testRequestRef.current !== reqId) return;
       setTestResult({
         ok: true,
         message: `接続テスト成功（APIバージョン: v${res.apiVersion}）`,
       });
     } catch (err) {
+      if (testRequestRef.current !== reqId) return;
       setTestResult({
         ok: false,
         message:
           err instanceof Error ? err.message : '接続テストに失敗しました。',
       });
     } finally {
-      setTesting(false);
+      if (testRequestRef.current === reqId) {
+        setTesting(false);
+      }
     }
   };
 
   const handleSaveGas = async () => {
+    ++testRequestRef.current;
+    setTesting(false);
     const check = validateGasUrl(url);
     if (!check.valid) {
       setTestResult({
@@ -110,6 +124,8 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   };
 
   const handleLocalStart = async () => {
+    ++testRequestRef.current;
+    setTesting(false);
     setSaving(true);
     setTestResult(null);
     try {
@@ -166,6 +182,8 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             value={url}
             disabled={saving}
             onChange={(e) => {
+              ++testRequestRef.current;
+              setTesting(false);
               setUrl(e.target.value);
               setTestResult(null);
             }}
@@ -236,8 +254,12 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             <button
               type="button"
               className="btn btn-ghost ml-auto"
-              disabled={testing || saving}
-              onClick={onBack}
+              disabled={saving}
+              onClick={() => {
+                ++testRequestRef.current;
+                setTesting(false);
+                onBack();
+              }}
             >
               戻る
             </button>
@@ -263,7 +285,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
           <button
             type="button"
             className="btn btn-secondary shrink-0"
-            disabled={testing || saving}
+            disabled={saving}
             onClick={handleLocalStart}
           >
             ブラウザ保存で開始

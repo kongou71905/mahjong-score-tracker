@@ -114,7 +114,12 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
               全角8文字（半角16文字）まで登録できます。論理削除した対局者と同名の再登録はできません。
             </p>
           </div>
-          <button type="button" className="btn btn-secondary" onClick={onBack}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy}
+            onClick={onBack}
+          >
             戻る
           </button>
         </div>
