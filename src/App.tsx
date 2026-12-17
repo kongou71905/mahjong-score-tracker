@@ -66,6 +66,9 @@ export default function App() {
   const [syncing, setSyncing] = useState<boolean>(false);
 
   const fetchGenerationRef = useRef<number>(0);
+  const connectionGenerationRef = useRef<number>(0);
+  const loadRequestRef = useRef<number>(0);
+  const syncRequestRef = useRef<number>(0);
   const activeTargetRef = useRef<{ mode: StorageMode | null; gasUrl: string }>({
     mode: null,
     gasUrl: '',
@@ -113,6 +116,7 @@ export default function App() {
     async (mode: StorageMode, url: string, restoreDraftOnLoad: boolean) => {
       const normalizedUrl = mode === 'gas' ? url : '';
       const reqGen = ++fetchGenerationRef.current;
+      const loadToken = ++loadRequestRef.current;
       setLoading(true);
       setBootError(null);
       try {
@@ -137,7 +141,7 @@ export default function App() {
             : '初期データの読み込みに失敗しました。'
         );
       } finally {
-        if (fetchGenerationRef.current === reqGen) {
+        if (loadRequestRef.current === loadToken) {
           setLoading(false);
         }
       }
@@ -146,8 +150,12 @@ export default function App() {
   );
 
   const runStartup = useCallback(() => {
+    ++connectionGenerationRef.current;
     ++fetchGenerationRef.current;
+    ++loadRequestRef.current;
+    ++syncRequestRef.current;
     setLoading(true);
+    setSyncing(false);
     setBootError(null);
     try {
       const queryResult = applyQueryGasUrlOnStartup();
@@ -184,17 +192,22 @@ export default function App() {
 
   const handleSaveGasConnection = async (nextUrl: string) => {
     const trimmedUrl = nextUrl.trim();
-    const connGen = ++fetchGenerationRef.current;
+    const connGen = ++connectionGenerationRef.current;
     const data = await fetchInitialData('gas', trimmedUrl);
-    if (fetchGenerationRef.current !== connGen) return;
+    if (connectionGenerationRef.current !== connGen) return;
 
     if (storageMode === 'gas' && gasUrl !== trimmedUrl) {
       clearEditSessionDraft();
     }
+    ++fetchGenerationRef.current;
+    ++loadRequestRef.current;
+    ++syncRequestRef.current;
     setSavedGasUrl(trimmedUrl);
     activeTargetRef.current = { mode: 'gas', gasUrl: trimmedUrl };
     setGasUrlState(trimmedUrl);
     setModeState('gas');
+    setLoading(false);
+    setBootError(null);
     setSyncing(false);
     setQueryNotice(null);
     setDraftNotice(null);
@@ -203,13 +216,18 @@ export default function App() {
   };
 
   const handleUseLocalMode = async () => {
-    const connGen = ++fetchGenerationRef.current;
+    const connGen = ++connectionGenerationRef.current;
     const data = await fetchInitialData('local', '');
-    if (fetchGenerationRef.current !== connGen) return;
+    if (connectionGenerationRef.current !== connGen) return;
 
+    ++fetchGenerationRef.current;
+    ++loadRequestRef.current;
+    ++syncRequestRef.current;
     setStorageMode('local');
     activeTargetRef.current = { mode: 'local', gasUrl: '' };
     setModeState('local');
+    setLoading(false);
+    setBootError(null);
     setSyncing(false);
     setQueryNotice(null);
     setDraftNotice(null);
@@ -325,6 +343,11 @@ export default function App() {
     if (draft.mode === 'edit' || options?.forceOverwrite) {
       const expectedBaseline =
         draft.mode === 'edit' ? draft.baseline : options?.expectedBaseline;
+      if (!expectedBaseline) {
+        throw new Error(
+          '更新前の基準データが取得できていないため更新できません。画面を再読込してください。'
+        );
+      }
       await updateSessionApi(reqMode, reqUrl, payload, expectedBaseline);
       if (draft.mode === 'edit') {
         clearEditSessionDraft();
@@ -339,6 +362,7 @@ export default function App() {
       const res = await saveSessionApi(reqMode, reqUrl, payload);
       if (res.skipped) {
         const latest = await fetchInitialData(reqMode, reqUrl);
+        if (!isCurrentTarget(reqMode, reqUrl)) return;
         if (!doesSessionMatchSavedData(latest, payload)) {
           return {
             conflict: true,
@@ -476,6 +500,7 @@ export default function App() {
     const reqMode = storageMode;
     const reqUrl = storageMode === 'gas' ? gasUrl : '';
     const syncGen = ++fetchGenerationRef.current;
+    const syncToken = ++syncRequestRef.current;
     setSyncing(true);
     try {
       const refreshed = await fetchInitialData(reqMode, reqUrl);
@@ -503,7 +528,7 @@ export default function App() {
           : '最新一覧の再取得に失敗しました。通信状況を確認して再度「再同期」を押してください。'
       );
     } finally {
-      if (fetchGenerationRef.current === syncGen) {
+      if (syncRequestRef.current === syncToken) {
         setSyncing(false);
       }
     }

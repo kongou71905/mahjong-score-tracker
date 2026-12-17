@@ -22,13 +22,15 @@ import {
   sanitizeRuleConfig,
 } from '../utils/mahjongCalc';
 
-export const REQUIRED_API_VERSION = '1.1';
+export const REQUIRED_API_VERSION = '2.0';
 
 const LS_GAS_URL = 'mj_gas_url';
 const LS_STORAGE_MODE = 'mj_storage_mode';
 const LS_DRAFT_NEW = 'mj_draft_new';
+const LS_DRAFT_NEW_PREFIX = 'mj_draft_new:';
 const LS_DRAFT_EDIT = 'mj_draft_edit';
 const LS_LOCAL_DB = 'mj_local_db';
+const MAX_SAVED_DRAFTS = 10;
 
 export function validateGasUrl(rawUrl: string): {
   valid: boolean;
@@ -300,13 +302,166 @@ function validatePersistedEnvelope(raw: unknown): PersistedDraftEnvelope | null 
   };
 }
 
+function getDraftStorageKey(target: DraftStorageTarget): string {
+  const normalized = normalizeDraftTarget(target);
+  return normalized.storage_mode === 'local'
+    ? `${LS_DRAFT_NEW_PREFIX}local`
+    : `${LS_DRAFT_NEW_PREFIX}gas:${encodeURIComponent(normalized.gas_url)}`;
+}
+
+interface StoredDraftEntry {
+  key: string;
+  updatedAt: number;
+  envelope: PersistedDraftEnvelope;
+}
+
+function listStoredDraftEntries(): StoredDraftEntry[] {
+  const entries: StoredDraftEntry[] = [];
+  const keys: string[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(LS_DRAFT_NEW_PREFIX)) {
+        keys.push(k);
+      }
+    }
+  } catch {
+    return entries;
+  }
+
+  for (const key of keys) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed: unknown = JSON.parse(raw);
+      const envelope = validatePersistedEnvelope(parsed);
+      if (envelope) {
+        const expectedKey = getDraftStorageKey({
+          mode: envelope.storage_mode,
+          gasUrl: envelope.gas_url,
+        });
+        if (expectedKey === key) {
+          entries.push({
+            key,
+            updatedAt: envelope.updated_at,
+            envelope,
+          });
+          continue;
+        }
+      }
+      const isUnknownNewerVersion =
+        isPlainObject(parsed) &&
+        typeof parsed.version === 'number' &&
+        parsed.version > 2;
+      if (!isUnknownNewerVersion) {
+        localStorage.removeItem(key);
+      }
+    } catch {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+  }
+  return entries;
+}
+
+function evictOldestInactiveDraft(excludeKey?: string): boolean {
+  const others = listStoredDraftEntries()
+    .filter((entry) => entry.key !== excludeKey)
+    .sort((a, b) => a.updatedAt - b.updatedAt);
+
+  if (others.length > 0) {
+    try {
+      localStorage.removeItem(others[0].key);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    const legacyRaw = localStorage.getItem(LS_DRAFT_NEW);
+    if (legacyRaw) {
+      const parsed: unknown = JSON.parse(legacyRaw);
+      const envelope = validatePersistedEnvelope(parsed);
+      if (envelope) {
+        const legacyKey = getDraftStorageKey({
+          mode: envelope.storage_mode,
+          gasUrl: envelope.gas_url,
+        });
+        if (legacyKey !== excludeKey) {
+          localStorage.removeItem(LS_DRAFT_NEW);
+          return true;
+        }
+      } else {
+        const isUnknownNewerVersion =
+          isPlainObject(parsed) &&
+          typeof parsed.version === 'number' &&
+          parsed.version > 2;
+        if (!isUnknownNewerVersion) {
+          localStorage.removeItem(LS_DRAFT_NEW);
+          return true;
+        }
+      }
+    }
+  } catch {
+    // Ignore fallback cleanup errors
+  }
+
+  return false;
+}
+
+function enforceDraftLimitBeforeSave(targetKey: string): void {
+  const others = listStoredDraftEntries()
+    .filter((entry) => entry.key !== targetKey)
+    .sort((a, b) => a.updatedAt - b.updatedAt);
+
+  while (others.length >= MAX_SAVED_DRAFTS) {
+    const oldest = others.shift();
+    if (!oldest) break;
+    try {
+      localStorage.removeItem(oldest.key);
+    } catch {
+      break;
+    }
+  }
+}
+
+function setItemWithDraftEviction(
+  key: string,
+  value: string,
+  activeDraftKey?: string
+): void {
+  try {
+    localStorage.setItem(key, value);
+    return;
+  } catch (err) {
+    for (let i = 0; i < MAX_SAVED_DRAFTS + 2; i++) {
+      if (!evictOldestInactiveDraft(activeDraftKey)) {
+        break;
+      }
+      try {
+        localStorage.setItem(key, value);
+        return;
+      } catch {
+        // Continue evicting older inactive drafts if possible
+      }
+    }
+    throw err;
+  }
+}
+
 export function getSavedGasUrl(): string {
   return localStorage.getItem(LS_GAS_URL) ?? '';
 }
 
 export function setSavedGasUrl(url: string): void {
-  localStorage.setItem(LS_GAS_URL, url.trim());
-  localStorage.setItem(LS_STORAGE_MODE, 'gas');
+  const trimmed = url.trim();
+  const activeKey = getDraftStorageKey({ mode: 'gas', gasUrl: trimmed });
+  setItemWithDraftEviction(LS_GAS_URL, trimmed, activeKey);
+  setItemWithDraftEviction(LS_STORAGE_MODE, 'gas', activeKey);
 }
 
 export function getStorageMode(): StorageMode | null {
@@ -317,37 +472,28 @@ export function getStorageMode(): StorageMode | null {
 }
 
 export function setStorageMode(mode: StorageMode): void {
-  localStorage.setItem(LS_STORAGE_MODE, mode);
+  const activeKey =
+    mode === 'local'
+      ? getDraftStorageKey({ mode: 'local', gasUrl: '' })
+      : getDraftStorageKey({ mode: 'gas', gasUrl: getSavedGasUrl() });
+  setItemWithDraftEviction(LS_STORAGE_MODE, mode, activeKey);
 }
 
-export function getNewSessionDraft(
-  target: DraftStorageTarget
-): RestoreDraftResult {
-  let raw: string | null = null;
-  try {
-    raw = localStorage.getItem(LS_DRAFT_NEW);
-  } catch {
-    return {
-      draft: null,
-      error:
-        '未確定の対局データ（下書き）の読み込み中にストレージアクセスエラーが発生しました。',
-    };
-  }
-  if (!raw) {
-    return { draft: null };
-  }
-
+function parseAndValidateDraftRaw(
+  raw: string,
+  storageKey: string
+): { envelope: PersistedDraftEnvelope | null; error?: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     try {
-      localStorage.removeItem(LS_DRAFT_NEW);
+      localStorage.removeItem(storageKey);
     } catch {
       // Ignore cleanup error
     }
     return {
-      draft: null,
+      envelope: null,
       error:
         '保存されていた未確定の対局データ（下書き）が破損していたため復元しませんでした。',
     };
@@ -361,28 +507,87 @@ export function getNewSessionDraft(
       parsed.version > 2;
     if (!isUnknownNewerVersion) {
       try {
-        localStorage.removeItem(LS_DRAFT_NEW);
+        localStorage.removeItem(storageKey);
       } catch {
         // Ignore cleanup error
       }
     }
     return {
-      draft: null,
+      envelope: null,
       error: isUnknownNewerVersion
         ? '新しいバージョンのアプリで保存された未確定の対局データがあるため復元しませんでした。ページを再読み込みして最新版をご利用ください。'
         : '保存されていた未確定の対局データ（下書き）の形式が不正なため復元しませんでした。',
     };
   }
 
+  return { envelope };
+}
+
+export function getNewSessionDraft(
+  target: DraftStorageTarget
+): RestoreDraftResult {
   const normalized = normalizeDraftTarget(target);
+  const targetKey = getDraftStorageKey(target);
+
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(targetKey);
+  } catch {
+    return {
+      draft: null,
+      error:
+        '未確定の対局データ（下書き）の読み込み中にストレージアクセスエラーが発生しました。',
+    };
+  }
+
+  if (raw) {
+    const { envelope, error } = parseAndValidateDraftRaw(raw, targetKey);
+    if (!envelope) {
+      return { draft: null, error };
+    }
+    if (
+      envelope.storage_mode !== normalized.storage_mode ||
+      envelope.gas_url !== normalized.gas_url
+    ) {
+      return { draft: null };
+    }
+    return { draft: envelope.draft };
+  }
+
+  // Fallback for v2 drafts saved under single legacy key LS_DRAFT_NEW
+  let legacyRaw: string | null = null;
+  try {
+    legacyRaw = localStorage.getItem(LS_DRAFT_NEW);
+  } catch {
+    return { draft: null };
+  }
+  if (!legacyRaw) {
+    return { draft: null };
+  }
+
+  const { envelope: legacyEnvelope, error } = parseAndValidateDraftRaw(
+    legacyRaw,
+    LS_DRAFT_NEW
+  );
+  if (!legacyEnvelope) {
+    return { draft: null, error };
+  }
   if (
-    envelope.storage_mode !== normalized.storage_mode ||
-    envelope.gas_url !== normalized.gas_url
+    legacyEnvelope.storage_mode !== normalized.storage_mode ||
+    legacyEnvelope.gas_url !== normalized.gas_url
   ) {
     return { draft: null };
   }
 
-  return { draft: envelope.draft };
+  try {
+    enforceDraftLimitBeforeSave(targetKey);
+    setItemWithDraftEviction(targetKey, legacyRaw, targetKey);
+    localStorage.removeItem(LS_DRAFT_NEW);
+  } catch {
+    // Even if migration fails, return the valid draft and leave LS_DRAFT_NEW intact
+  }
+
+  return { draft: legacyEnvelope.draft };
 }
 
 export function saveNewSessionDraft(
@@ -390,12 +595,14 @@ export function saveNewSessionDraft(
   target: DraftStorageTarget
 ): SaveDraftResult {
   const normalized = normalizeDraftTarget(target);
+  const targetKey = getDraftStorageKey(target);
   const expectedPrevRevision = draft.revision ?? 0;
   let conflictWarning: string | undefined;
   let baseRevision = expectedPrevRevision;
 
   try {
-    const raw = localStorage.getItem(LS_DRAFT_NEW);
+    const raw =
+      localStorage.getItem(targetKey) ?? localStorage.getItem(LS_DRAFT_NEW);
     if (raw) {
       const existing = validatePersistedEnvelope(JSON.parse(raw));
       if (
@@ -431,7 +638,25 @@ export function saveNewSessionDraft(
   };
 
   try {
-    localStorage.setItem(LS_DRAFT_NEW, JSON.stringify(envelope));
+    enforceDraftLimitBeforeSave(targetKey);
+    setItemWithDraftEviction(targetKey, JSON.stringify(envelope), targetKey);
+
+    try {
+      const legacyRaw = localStorage.getItem(LS_DRAFT_NEW);
+      if (legacyRaw) {
+        const legacyEnv = validatePersistedEnvelope(JSON.parse(legacyRaw));
+        if (
+          legacyEnv &&
+          legacyEnv.storage_mode === normalized.storage_mode &&
+          legacyEnv.gas_url === normalized.gas_url
+        ) {
+          localStorage.removeItem(LS_DRAFT_NEW);
+        }
+      }
+    } catch {
+      // Ignore legacy key cleanup issues
+    }
+
     return {
       draft: nextDraft,
       saved: true,
@@ -455,37 +680,60 @@ export function clearNewSessionDraft(expected?: {
 }): ClearDraftResult {
   try {
     if (!expected) {
+      for (const entry of listStoredDraftEntries()) {
+        localStorage.removeItem(entry.key);
+      }
       localStorage.removeItem(LS_DRAFT_NEW);
       return { cleared: true, reason: 'cleared' };
     }
-    const raw = localStorage.getItem(LS_DRAFT_NEW);
-    if (!raw) return { cleared: false, reason: 'not_found' };
 
-    const parsed = JSON.parse(raw);
-    const envelope = validatePersistedEnvelope(parsed);
-    if (!envelope) {
-      return { cleared: false, reason: 'invalid' };
-    }
-    if (envelope.session_id !== expected.sessionId) {
-      return { cleared: false, reason: 'mismatch_session' };
-    }
-    if (expected.target) {
-      const normalized = normalizeDraftTarget(expected.target);
-      if (
-        envelope.storage_mode !== normalized.storage_mode ||
-        envelope.gas_url !== normalized.gas_url
-      ) {
-        return { cleared: false, reason: 'mismatch_target' };
+    const candidateKeys = expected.target
+      ? [getDraftStorageKey(expected.target), LS_DRAFT_NEW]
+      : [LS_DRAFT_NEW];
+
+    let sawKey = false;
+    let lastMismatchReason: ClearDraftResult['reason'] = 'not_found';
+
+    for (const storageKey of candidateKeys) {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      sawKey = true;
+
+      const parsed = JSON.parse(raw);
+      const envelope = validatePersistedEnvelope(parsed);
+      if (!envelope) {
+        lastMismatchReason = 'invalid';
+        continue;
       }
+      if (envelope.session_id !== expected.sessionId) {
+        lastMismatchReason = 'mismatch_session';
+        continue;
+      }
+      if (expected.target) {
+        const normalized = normalizeDraftTarget(expected.target);
+        if (
+          envelope.storage_mode !== normalized.storage_mode ||
+          envelope.gas_url !== normalized.gas_url
+        ) {
+          lastMismatchReason = 'mismatch_target';
+          continue;
+        }
+      }
+      if (
+        typeof expected.revision !== 'number' ||
+        envelope.revision !== expected.revision
+      ) {
+        lastMismatchReason = 'mismatch_revision';
+        continue;
+      }
+      localStorage.removeItem(storageKey);
+      return { cleared: true, reason: 'cleared' };
     }
-    if (
-      typeof expected.revision !== 'number' ||
-      envelope.revision !== expected.revision
-    ) {
-      return { cleared: false, reason: 'mismatch_revision' };
-    }
-    localStorage.removeItem(LS_DRAFT_NEW);
-    return { cleared: true, reason: 'cleared' };
+
+    return {
+      cleared: false,
+      reason: sawKey ? lastMismatchReason : 'not_found',
+    };
   } catch {
     return { cleared: false, reason: 'error' };
   }
@@ -636,12 +884,18 @@ function readLocalDb(): InitialDataPayload {
     game_details: [],
     settings: ruleConfigToSettingsRows(DEFAULT_RULE_CONFIG),
   };
-  localStorage.setItem(LS_LOCAL_DB, JSON.stringify(initial));
+  const localDraftKey = getDraftStorageKey({ mode: 'local', gasUrl: '' });
+  setItemWithDraftEviction(
+    LS_LOCAL_DB,
+    JSON.stringify(initial),
+    localDraftKey
+  );
   return initial;
 }
 
 function writeLocalDb(db: InitialDataPayload): void {
-  localStorage.setItem(LS_LOCAL_DB, JSON.stringify(db));
+  const localDraftKey = getDraftStorageKey({ mode: 'local', gasUrl: '' });
+  setItemWithDraftEviction(LS_LOCAL_DB, JSON.stringify(db), localDraftKey);
 }
 
 export async function testGasConnection(
@@ -903,8 +1157,13 @@ export async function updateSessionApi(
     daily_records: DailyRecord[];
     game_details: GameDetail[];
   },
-  expectedSnapshot?: SessionSnapshot
+  expectedSnapshot: SessionSnapshot
 ): Promise<void> {
+  if (!expectedSnapshot) {
+    throw new Error(
+      '更新前の基準データが取得できていないため更新できません。画面を再読込してください。'
+    );
+  }
   const filteredDaily = payload.daily_records.filter(
     (r) => !(r.game_count === 0 && r.chip_diff === 0)
   );
@@ -919,10 +1178,7 @@ export async function updateSessionApi(
         '対象の対局データはすでに削除されているため更新できません。過去データ画面を再読込してください。'
       );
     }
-    if (
-      expectedSnapshot &&
-      !areSessionSnapshotsEqual(expectedSnapshot, currentSnapshot)
-    ) {
+    if (!areSessionSnapshotsEqual(expectedSnapshot, currentSnapshot)) {
       throw new Error(
         '他のタブによってこの対局データがすでに更新されています。過去データ画面を再読込して最新内容を確認してください。'
       );
@@ -940,11 +1196,11 @@ export async function updateSessionApi(
   }
 
   await postGas(gasUrl, {
-    action: 'updateSession',
+    action: 'updateSessionChecked',
     session_id: payload.session_id,
     daily_records: filteredDaily,
     game_details: payload.game_details,
-    ...(expectedSnapshot ? { expected_snapshot: expectedSnapshot } : {}),
+    expected_snapshot: expectedSnapshot,
   });
 }
 
