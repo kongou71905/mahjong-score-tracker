@@ -367,19 +367,46 @@ function listStoredDraftEntries(): StoredDraftEntry[] {
   return entries;
 }
 
-function evictOldestInactiveDraft(excludeKey?: string): boolean {
-  const others = listStoredDraftEntries()
-    .filter((entry) => entry.key !== excludeKey)
-    .sort((a, b) => a.updatedAt - b.updatedAt);
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown };
+  return (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014
+  );
+}
 
-  if (others.length > 0) {
-    try {
-      localStorage.removeItem(others[0].key);
-      return true;
-    } catch {
-      return false;
-    }
+function isUnknownNewerDraftVersion(parsed: unknown): boolean {
+  return (
+    isPlainObject(parsed) &&
+    typeof parsed.version === 'number' &&
+    parsed.version > 2
+  );
+}
+
+function doesRawDraftMatchTarget(
+  parsed: Record<string, unknown>,
+  normalized: { storage_mode: StorageMode; gas_url: string }
+): boolean {
+  if (parsed.storage_mode !== normalized.storage_mode) return false;
+  if (normalized.storage_mode === 'local') {
+    return parsed.gas_url === '' || parsed.gas_url === undefined;
   }
+  return (
+    typeof parsed.gas_url === 'string' &&
+    parsed.gas_url.trim() === normalized.gas_url
+  );
+}
+
+function listEvictableFallbackEntries(
+  excludeKey: string
+): Array<{ key: string; updatedAt: number }> {
+  const candidates: Array<{ key: string; updatedAt: number }> =
+    listStoredDraftEntries()
+      .filter((entry) => entry.key !== excludeKey)
+      .map((entry) => ({ key: entry.key, updatedAt: entry.updatedAt }));
 
   try {
     const legacyRaw = localStorage.getItem(LS_DRAFT_NEW);
@@ -392,63 +419,98 @@ function evictOldestInactiveDraft(excludeKey?: string): boolean {
           gasUrl: envelope.gas_url,
         });
         if (legacyKey !== excludeKey) {
-          localStorage.removeItem(LS_DRAFT_NEW);
-          return true;
+          candidates.push({
+            key: LS_DRAFT_NEW,
+            updatedAt: envelope.updated_at,
+          });
         }
-      } else {
-        const isUnknownNewerVersion =
-          isPlainObject(parsed) &&
-          typeof parsed.version === 'number' &&
-          parsed.version > 2;
-        if (!isUnknownNewerVersion) {
-          localStorage.removeItem(LS_DRAFT_NEW);
-          return true;
-        }
+      } else if (!isUnknownNewerDraftVersion(parsed)) {
+        candidates.push({ key: LS_DRAFT_NEW, updatedAt: 0 });
       }
     }
   } catch {
-    // Ignore fallback cleanup errors
+    // Ignore malformed legacy entry during fallback check
   }
 
-  return false;
+  return candidates.sort((a, b) => a.updatedAt - b.updatedAt);
 }
 
-function enforceDraftLimitBeforeSave(targetKey: string): void {
-  const others = listStoredDraftEntries()
-    .filter((entry) => entry.key !== targetKey)
-    .sort((a, b) => a.updatedAt - b.updatedAt);
-
-  while (others.length >= MAX_SAVED_DRAFTS) {
-    const oldest = others.shift();
-    if (!oldest) break;
+function rollbackRemovedDrafts(
+  backups: Array<{ key: string; raw: string }>
+): void {
+  for (let i = backups.length - 1; i >= 0; i--) {
     try {
-      localStorage.removeItem(oldest.key);
+      localStorage.setItem(backups[i].key, backups[i].raw);
     } catch {
-      break;
+      // Best-effort rollback
     }
   }
 }
 
-function setItemWithDraftEviction(
-  key: string,
-  value: string,
-  activeDraftKey?: string
+function saveDraftWithLimitAndRollback(
+  targetKey: string,
+  serializedEnvelope: string
 ): void {
+  const removedBackups: Array<{ key: string; raw: string }> = [];
+  const evictedKeys = new Set<string>();
+
+  const tryRemoveWithBackup = (key: string): boolean => {
+    if (evictedKeys.has(key)) return false;
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) return false;
+      localStorage.removeItem(key);
+      removedBackups.push({ key, raw });
+      evictedKeys.add(key);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   try {
-    localStorage.setItem(key, value);
-    return;
-  } catch (err) {
-    for (let i = 0; i < MAX_SAVED_DRAFTS + 2; i++) {
-      if (!evictOldestInactiveDraft(activeDraftKey)) {
+    const others = listStoredDraftEntries()
+      .filter((entry) => entry.key !== targetKey)
+      .sort((a, b) => a.updatedAt - b.updatedAt);
+
+    while (others.length >= MAX_SAVED_DRAFTS) {
+      const oldest = others.shift();
+      if (!oldest) break;
+      if (!tryRemoveWithBackup(oldest.key)) {
         break;
       }
-      try {
-        localStorage.setItem(key, value);
-        return;
-      } catch {
-        // Continue evicting older inactive drafts if possible
-      }
     }
+
+    try {
+      localStorage.setItem(targetKey, serializedEnvelope);
+      return;
+    } catch (err) {
+      if (!isQuotaExceededError(err)) {
+        rollbackRemovedDrafts(removedBackups);
+        throw err;
+      }
+
+      const fallbackCandidates = listEvictableFallbackEntries(targetKey);
+      for (const candidate of fallbackCandidates) {
+        if (!tryRemoveWithBackup(candidate.key)) {
+          continue;
+        }
+        try {
+          localStorage.setItem(targetKey, serializedEnvelope);
+          return;
+        } catch (retryErr) {
+          if (!isQuotaExceededError(retryErr)) {
+            rollbackRemovedDrafts(removedBackups);
+            throw retryErr;
+          }
+        }
+      }
+
+      rollbackRemovedDrafts(removedBackups);
+      throw err;
+    }
+  } catch (err) {
+    rollbackRemovedDrafts(removedBackups);
     throw err;
   }
 }
@@ -459,9 +521,22 @@ export function getSavedGasUrl(): string {
 
 export function setSavedGasUrl(url: string): void {
   const trimmed = url.trim();
-  const activeKey = getDraftStorageKey({ mode: 'gas', gasUrl: trimmed });
-  setItemWithDraftEviction(LS_GAS_URL, trimmed, activeKey);
-  setItemWithDraftEviction(LS_STORAGE_MODE, 'gas', activeKey);
+  const prevGasUrl = localStorage.getItem(LS_GAS_URL);
+  localStorage.setItem(LS_GAS_URL, trimmed);
+  try {
+    localStorage.setItem(LS_STORAGE_MODE, 'gas');
+  } catch (err) {
+    try {
+      if (prevGasUrl === null) {
+        localStorage.removeItem(LS_GAS_URL);
+      } else {
+        localStorage.setItem(LS_GAS_URL, prevGasUrl);
+      }
+    } catch {
+      // Ignore rollback error
+    }
+    throw err;
+  }
 }
 
 export function getStorageMode(): StorageMode | null {
@@ -472,11 +547,7 @@ export function getStorageMode(): StorageMode | null {
 }
 
 export function setStorageMode(mode: StorageMode): void {
-  const activeKey =
-    mode === 'local'
-      ? getDraftStorageKey({ mode: 'local', gasUrl: '' })
-      : getDraftStorageKey({ mode: 'gas', gasUrl: getSavedGasUrl() });
-  setItemWithDraftEviction(LS_STORAGE_MODE, mode, activeKey);
+  localStorage.setItem(LS_STORAGE_MODE, mode);
 }
 
 function parseAndValidateDraftRaw(
@@ -530,8 +601,10 @@ export function getNewSessionDraft(
   const targetKey = getDraftStorageKey(target);
 
   let raw: string | null = null;
+  let legacyRaw: string | null = null;
   try {
     raw = localStorage.getItem(targetKey);
+    legacyRaw = localStorage.getItem(LS_DRAFT_NEW);
   } catch {
     return {
       draft: null,
@@ -540,54 +613,79 @@ export function getNewSessionDraft(
     };
   }
 
+  let targetEnvelope: PersistedDraftEnvelope | null = null;
+  let targetError: string | undefined;
   if (raw) {
-    const { envelope, error } = parseAndValidateDraftRaw(raw, targetKey);
-    if (!envelope) {
-      return { draft: null, error };
+    const parsed = parseAndValidateDraftRaw(raw, targetKey);
+    targetEnvelope = parsed.envelope;
+    targetError = parsed.error;
+  }
+
+  let legacyEnvelope: PersistedDraftEnvelope | null = null;
+  let legacyError: string | undefined;
+  if (legacyRaw) {
+    const parsed = parseAndValidateDraftRaw(legacyRaw, LS_DRAFT_NEW);
+    legacyEnvelope = parsed.envelope;
+    legacyError = parsed.error;
+  }
+
+  const targetMatches =
+    targetEnvelope !== null &&
+    targetEnvelope.storage_mode === normalized.storage_mode &&
+    targetEnvelope.gas_url === normalized.gas_url;
+  const legacyMatches =
+    legacyEnvelope !== null &&
+    legacyEnvelope.storage_mode === normalized.storage_mode &&
+    legacyEnvelope.gas_url === normalized.gas_url;
+
+  if (targetMatches && legacyMatches && targetEnvelope && legacyEnvelope) {
+    const useLegacy =
+      legacyEnvelope.session_id === targetEnvelope.session_id
+        ? legacyEnvelope.revision > targetEnvelope.revision
+        : legacyEnvelope.updated_at > targetEnvelope.updated_at;
+    return { draft: useLegacy ? legacyEnvelope.draft : targetEnvelope.draft };
+  }
+
+  if (targetMatches && targetEnvelope) {
+    return { draft: targetEnvelope.draft };
+  }
+
+  if (legacyMatches && legacyEnvelope && legacyRaw) {
+    // Opportunistic migration only when targetKey is empty, under draft limit, and no other drafts are evicted
+    try {
+      if (!raw) {
+        const otherCount = listStoredDraftEntries().filter(
+          (entry) => entry.key !== targetKey
+        ).length;
+        if (otherCount < MAX_SAVED_DRAFTS) {
+          localStorage.setItem(targetKey, legacyRaw);
+          localStorage.removeItem(LS_DRAFT_NEW);
+        }
+      }
+    } catch {
+      // Leave LS_DRAFT_NEW intact without evicting any other destination's draft
     }
-    if (
-      envelope.storage_mode !== normalized.storage_mode ||
-      envelope.gas_url !== normalized.gas_url
-    ) {
-      return { draft: null };
+    return { draft: legacyEnvelope.draft };
+  }
+
+  if (targetError) {
+    return { draft: null, error: targetError };
+  }
+  if (legacyRaw && !legacyEnvelope && legacyError) {
+    try {
+      const parsedLegacy: unknown = JSON.parse(legacyRaw);
+      if (
+        isUnknownNewerDraftVersion(parsedLegacy) &&
+        doesRawDraftMatchTarget(parsedLegacy as Record<string, unknown>, normalized)
+      ) {
+        return { draft: null, error: legacyError };
+      }
+    } catch {
+      // Ignore unparseable legacy error when unrelated
     }
-    return { draft: envelope.draft };
   }
 
-  // Fallback for v2 drafts saved under single legacy key LS_DRAFT_NEW
-  let legacyRaw: string | null = null;
-  try {
-    legacyRaw = localStorage.getItem(LS_DRAFT_NEW);
-  } catch {
-    return { draft: null };
-  }
-  if (!legacyRaw) {
-    return { draft: null };
-  }
-
-  const { envelope: legacyEnvelope, error } = parseAndValidateDraftRaw(
-    legacyRaw,
-    LS_DRAFT_NEW
-  );
-  if (!legacyEnvelope) {
-    return { draft: null, error };
-  }
-  if (
-    legacyEnvelope.storage_mode !== normalized.storage_mode ||
-    legacyEnvelope.gas_url !== normalized.gas_url
-  ) {
-    return { draft: null };
-  }
-
-  try {
-    enforceDraftLimitBeforeSave(targetKey);
-    setItemWithDraftEviction(targetKey, legacyRaw, targetKey);
-    localStorage.removeItem(LS_DRAFT_NEW);
-  } catch {
-    // Even if migration fails, return the valid draft and leave LS_DRAFT_NEW intact
-  }
-
-  return { draft: legacyEnvelope.draft };
+  return { draft: null };
 }
 
 export function saveNewSessionDraft(
@@ -600,25 +698,45 @@ export function saveNewSessionDraft(
   let conflictWarning: string | undefined;
   let baseRevision = expectedPrevRevision;
 
-  try {
-    const raw =
-      localStorage.getItem(targetKey) ?? localStorage.getItem(LS_DRAFT_NEW);
-    if (raw) {
-      const existing = validatePersistedEnvelope(JSON.parse(raw));
+  for (const candidateKey of [targetKey, LS_DRAFT_NEW]) {
+    try {
+      const raw = localStorage.getItem(candidateKey);
+      if (!raw) continue;
+      const parsed: unknown = JSON.parse(raw);
+
+      if (isUnknownNewerDraftVersion(parsed)) {
+        const matchesThisTarget =
+          candidateKey === targetKey ||
+          (isPlainObject(parsed) && doesRawDraftMatchTarget(parsed, normalized));
+        if (matchesThisTarget) {
+          return {
+            draft: { ...draft },
+            saved: false,
+            error:
+              '新しいバージョンのアプリで保存された未確定の対局データがあるため上書き保存しませんでした。ページを再読み込みして最新版をご利用ください。',
+          };
+        }
+        continue;
+      }
+
+      const existing = validatePersistedEnvelope(parsed);
       if (
         existing &&
         existing.storage_mode === normalized.storage_mode &&
         existing.gas_url === normalized.gas_url &&
-        existing.session_id === draft.session_id &&
-        existing.revision > expectedPrevRevision
+        existing.session_id === draft.session_id
       ) {
-        baseRevision = existing.revision;
-        conflictWarning =
-          '別のタブでも同じ対局の下書きが更新されています。内容の競合にご注意ください。';
+        if (existing.revision > baseRevision) {
+          baseRevision = existing.revision;
+        }
+        if (existing.revision > expectedPrevRevision) {
+          conflictWarning =
+            '別のタブでも同じ対局の下書きが更新されています。内容の競合にご注意ください。';
+        }
       }
+    } catch {
+      // Ignore pre-read issues on non-v3 entries
     }
-  } catch {
-    // Ignore pre-read issues; attempt save below
   }
 
   const nextRevision = baseRevision + 1;
@@ -638,19 +756,23 @@ export function saveNewSessionDraft(
   };
 
   try {
-    enforceDraftLimitBeforeSave(targetKey);
-    setItemWithDraftEviction(targetKey, JSON.stringify(envelope), targetKey);
+    saveDraftWithLimitAndRollback(targetKey, JSON.stringify(envelope));
 
     try {
       const legacyRaw = localStorage.getItem(LS_DRAFT_NEW);
       if (legacyRaw) {
-        const legacyEnv = validatePersistedEnvelope(JSON.parse(legacyRaw));
-        if (
-          legacyEnv &&
-          legacyEnv.storage_mode === normalized.storage_mode &&
-          legacyEnv.gas_url === normalized.gas_url
-        ) {
-          localStorage.removeItem(LS_DRAFT_NEW);
+        const legacyParsed: unknown = JSON.parse(legacyRaw);
+        if (!isUnknownNewerDraftVersion(legacyParsed)) {
+          const legacyEnv = validatePersistedEnvelope(legacyParsed);
+          if (
+            legacyEnv &&
+            legacyEnv.storage_mode === normalized.storage_mode &&
+            legacyEnv.gas_url === normalized.gas_url &&
+            (legacyEnv.session_id !== nextDraft.session_id ||
+              legacyEnv.revision <= nextRevision)
+          ) {
+            localStorage.removeItem(LS_DRAFT_NEW);
+          }
         }
       }
     } catch {
@@ -691,22 +813,30 @@ export function clearNewSessionDraft(expected?: {
       ? [getDraftStorageKey(expected.target), LS_DRAFT_NEW]
       : [LS_DRAFT_NEW];
 
-    let sawKey = false;
-    let lastMismatchReason: ClearDraftResult['reason'] = 'not_found';
+    const matchingSessionCopies: Array<{
+      storageKey: string;
+      revision: number;
+    }> = [];
+    let sawUnrelatedMismatch: ClearDraftResult['reason'] | null = null;
 
     for (const storageKey of candidateKeys) {
       const raw = localStorage.getItem(storageKey);
       if (!raw) continue;
-      sawKey = true;
 
-      const parsed = JSON.parse(raw);
-      const envelope = validatePersistedEnvelope(parsed);
-      if (!envelope) {
-        lastMismatchReason = 'invalid';
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        if (!sawUnrelatedMismatch) {
+          sawUnrelatedMismatch = 'invalid';
+        }
         continue;
       }
-      if (envelope.session_id !== expected.sessionId) {
-        lastMismatchReason = 'mismatch_session';
+      const envelope = validatePersistedEnvelope(parsed);
+      if (!envelope) {
+        if (!sawUnrelatedMismatch) {
+          sawUnrelatedMismatch = 'invalid';
+        }
         continue;
       }
       if (expected.target) {
@@ -715,24 +845,59 @@ export function clearNewSessionDraft(expected?: {
           envelope.storage_mode !== normalized.storage_mode ||
           envelope.gas_url !== normalized.gas_url
         ) {
-          lastMismatchReason = 'mismatch_target';
+          if (
+            !sawUnrelatedMismatch ||
+            sawUnrelatedMismatch === 'invalid'
+          ) {
+            sawUnrelatedMismatch = 'mismatch_target';
+          }
           continue;
         }
       }
-      if (
-        typeof expected.revision !== 'number' ||
-        envelope.revision !== expected.revision
-      ) {
-        lastMismatchReason = 'mismatch_revision';
+      if (envelope.session_id !== expected.sessionId) {
+        if (
+          !sawUnrelatedMismatch ||
+          sawUnrelatedMismatch === 'invalid' ||
+          sawUnrelatedMismatch === 'mismatch_target'
+        ) {
+          sawUnrelatedMismatch = 'mismatch_session';
+        }
         continue;
       }
-      localStorage.removeItem(storageKey);
+
+      matchingSessionCopies.push({
+        storageKey,
+        revision: envelope.revision,
+      });
+    }
+
+    if (matchingSessionCopies.length > 0) {
+      if (typeof expected.revision !== 'number') {
+        return { cleared: false, reason: 'mismatch_revision' };
+      }
+      const hasNewerRevision = matchingSessionCopies.some(
+        (copy) => copy.revision > expected.revision!
+      );
+      if (hasNewerRevision) {
+        return { cleared: false, reason: 'mismatch_revision' };
+      }
+
+      const hasExactMatch = matchingSessionCopies.some(
+        (copy) => copy.revision === expected.revision
+      );
+      if (!hasExactMatch) {
+        return { cleared: false, reason: 'mismatch_revision' };
+      }
+
+      for (const copy of matchingSessionCopies) {
+        localStorage.removeItem(copy.storageKey);
+      }
       return { cleared: true, reason: 'cleared' };
     }
 
     return {
       cleared: false,
-      reason: sawKey ? lastMismatchReason : 'not_found',
+      reason: sawUnrelatedMismatch ?? 'not_found',
     };
   } catch {
     return { cleared: false, reason: 'error' };
@@ -824,7 +989,10 @@ async function postGas<T>(
     headers: {
       'Content-Type': 'text/plain',
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      clientApiVersion: REQUIRED_API_VERSION,
+    }),
   });
 
   if (!res.ok) {
@@ -884,18 +1052,12 @@ function readLocalDb(): InitialDataPayload {
     game_details: [],
     settings: ruleConfigToSettingsRows(DEFAULT_RULE_CONFIG),
   };
-  const localDraftKey = getDraftStorageKey({ mode: 'local', gasUrl: '' });
-  setItemWithDraftEviction(
-    LS_LOCAL_DB,
-    JSON.stringify(initial),
-    localDraftKey
-  );
+  localStorage.setItem(LS_LOCAL_DB, JSON.stringify(initial));
   return initial;
 }
 
 function writeLocalDb(db: InitialDataPayload): void {
-  const localDraftKey = getDraftStorageKey({ mode: 'local', gasUrl: '' });
-  setItemWithDraftEviction(LS_LOCAL_DB, JSON.stringify(db), localDraftKey);
+  localStorage.setItem(LS_LOCAL_DB, JSON.stringify(db));
 }
 
 export async function testGasConnection(
