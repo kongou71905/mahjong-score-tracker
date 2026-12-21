@@ -76,7 +76,7 @@ export const TopView: React.FC<TopViewProps> = ({
   ];
 
   const appVersion =
-    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.0.0';
+    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.0.1';
 
   return (
     <div className="flex-1 flex flex-col gap-5">

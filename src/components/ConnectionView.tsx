@@ -44,6 +44,9 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
 }) => {
   const [url, setUrl] = useState(initialGasUrl);
   const [passcode, setPasscode] = useState(initialPasscode);
+  const [passcodeOwnerUrl, setPasscodeOwnerUrl] = useState(
+    initialPasscode ? initialGasUrl.trim() : ''
+  );
   const [showPasscode, setShowPasscode] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -51,22 +54,41 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     ok: boolean;
     message: string;
   } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const testRequestRef = useRef<number>(0);
   const testAbortRef = useRef<AbortController | null>(null);
+  const urlRef = useRef<string>(initialGasUrl.trim());
+  const copyTimerRef = useRef<number | null>(null);
+
+  const clearCopyFeedback = () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedUrl(null);
+  };
 
   useEffect(() => {
+    urlRef.current = url.trim();
+  }, [url]);
+
+  useEffect(() => {
+    const trimmed = initialGasUrl.trim();
     setUrl(initialGasUrl);
-  }, [initialGasUrl]);
-
-  useEffect(() => {
+    urlRef.current = trimmed;
     setPasscode(initialPasscode);
-  }, [initialPasscode]);
+    setPasscodeOwnerUrl(initialPasscode ? trimmed : '');
+    clearCopyFeedback();
+  }, [initialGasUrl, initialPasscode]);
 
   useEffect(() => {
     return () => {
       testRequestRef.current += 1;
       testAbortRef.current?.abort();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -137,6 +159,18 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     }
 
     const trimmedUrl = url.trim();
+    const isPasscodeOwnedByCurrentUrl =
+      passcode.length === 0 || passcodeOwnerUrl === trimmedUrl;
+    if (!isPasscodeOwnedByCurrentUrl) {
+      setPasscode('');
+      setPasscodeOwnerUrl('');
+      setTestResult({
+        ok: false,
+        message:
+          '接続先URLが変更されたため、パスコードを再確認・再入力してください。',
+      });
+      return;
+    }
     const trimmedPasscode = passcode;
 
     // パスコード入力ありの場合はクライアント形式チェック
@@ -162,6 +196,15 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
         // 空欄 → 閲覧専用モードで開始
         await onSaveGas(trimmedUrl, { authMode: 'readonly', passcode: '' });
       } else {
+        // 送信直前にも URL 一致を確認（#7 案A）
+        if (passcodeOwnerUrl !== trimmedUrl || urlRef.current !== trimmedUrl) {
+          setTestResult({
+            ok: false,
+            message:
+              '接続先URLが変更されたため処理を中断しました。パスコードを確認してください。',
+          });
+          return;
+        }
         // 入力あり → GAS側で照合。不一致/未設定/ロック中は接続設定に留まる
         await verifyPasscodeApi(trimmedUrl, trimmedPasscode);
         await onSaveGas(trimmedUrl, {
@@ -185,12 +228,19 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   const handleCopyLink = async () => {
     const check = validateGasUrl(url);
     if (!check.valid) return;
-    const shareUrl = buildShareLink(url);
+    const targetUrl = url.trim();
+    const shareUrl = buildShareLink(targetUrl);
+    clearCopyFeedback();
     try {
       await navigator.clipboard.writeText(shareUrl);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      if (urlRef.current !== targetUrl) return;
+      setCopiedUrl(targetUrl);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedUrl((prev) => (prev === targetUrl ? null : prev));
+      }, 2000);
     } catch {
+      if (urlRef.current !== targetUrl) return;
       setTestResult({
         ok: false,
         message: `コピーに失敗しました。手動でコピーしてください: ${shareUrl}`,
@@ -266,8 +316,16 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             value={url}
             disabled={saving}
             onChange={(e) => {
+              const nextValue = e.target.value;
+              const nextTrimmed = nextValue.trim();
               cancelPendingTest();
-              setUrl(e.target.value);
+              clearCopyFeedback();
+              setUrl(nextValue);
+              urlRef.current = nextTrimmed;
+              if (nextTrimmed !== passcodeOwnerUrl) {
+                setPasscode('');
+                setPasscodeOwnerUrl('');
+              }
               setTestResult(null);
             }}
           />
@@ -300,7 +358,9 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
               value={passcode}
               disabled={saving}
               onChange={(e) => {
-                setPasscode(e.target.value);
+                const nextPasscode = e.target.value;
+                setPasscode(nextPasscode);
+                setPasscodeOwnerUrl(nextPasscode ? url.trim() : '');
                 setTestResult(null);
               }}
             />
@@ -363,7 +423,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             disabled={!urlCheck.valid || saving}
             onClick={handleCopyLink}
           >
-            {copied ? (
+            {copiedUrl !== null && copiedUrl === url.trim() ? (
               <>
                 <Check size={16} />
                 <span>コピーしました</span>

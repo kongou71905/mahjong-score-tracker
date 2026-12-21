@@ -141,6 +141,7 @@ export const RuleSettingsView: React.FC<RuleSettingsViewProps> = ({
                 <button
                   key={opt.key}
                   type="button"
+                  aria-pressed={active}
                   disabled={readOnly || saving}
                   onClick={() =>
                     setForm((prev) => ({ ...prev, game_type: opt.key }))

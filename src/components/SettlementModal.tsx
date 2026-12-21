@@ -12,6 +12,13 @@ interface SettlementModalProps {
   onClose: () => void;
 }
 
+function formatBigIntSigned(value: bigint): string {
+  if (value === 0n) return '0';
+  const abs = value < 0n ? -value : value;
+  const formatted = abs.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return value > 0n ? `+${formatted}` : `-${formatted}`;
+}
+
 export const SettlementModal: React.FC<SettlementModalProps> = ({
   open,
   participants,
@@ -24,6 +31,8 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
 
   if (!open) return null;
 
+  const isRateValid = Number.isSafeInteger(rate) && rate > 0;
+
   return (
     <div
       ref={dialogRef}
@@ -34,9 +43,9 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
       aria-modal="true"
       aria-labelledby="settlement-modal-title"
     >
-      <div className="surface-card w-full max-w-md overflow-hidden shadow-2xl">
+      <div className="surface-card w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl">
         <div
-          className="px-5 py-3.5 border-b flex items-center justify-between gap-3"
+          className="px-5 py-3.5 border-b flex items-center justify-between gap-3 shrink-0"
           style={{ borderColor: 'var(--color-border)' }}
         >
           <div>
@@ -47,7 +56,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
               className="text-xs tabular-nums"
               style={{ color: 'var(--color-text-secondary)' }}
             >
-              レート: 1pt = {formatNumber(rate)}
+              レート: 1pt = {isRateValid ? formatNumber(rate) : '不正な設定値'}
             </p>
           </div>
           <button
@@ -60,10 +69,14 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
           </button>
         </div>
 
-        <div className="divide-y" style={{ borderColor: 'var(--color-border)' }}>
+        <div
+          className="flex-1 min-h-0 overflow-y-auto divide-y"
+          style={{ borderColor: 'var(--color-border)' }}
+        >
           {participants.map((p) => {
             const pt = normalizeZero(totalsByPlayer[p.player_id] ?? 0);
-            const settled = normalizeZero(pt * rate);
+            const canCalculate = isRateValid && Number.isSafeInteger(pt);
+            const settled = canCalculate ? BigInt(pt) * BigInt(rate) : null;
             return (
               <div
                 key={p.player_id}
@@ -71,30 +84,47 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
                 style={{ borderColor: 'var(--color-border)' }}
               >
                 <span className="font-bold text-sm truncate">{p.name}</span>
-                <div className="text-right tabular-nums">
-                  <div
-                    className="text-base font-bold"
-                    style={{
-                      color:
-                        settled > 0
-                          ? 'var(--color-positive)'
-                          : settled < 0
-                            ? 'var(--color-negative)'
-                            : 'var(--color-text-secondary)',
-                    }}
-                  >
-                    {settled > 0
-                      ? `+${formatNumber(settled)}`
-                      : settled < 0
-                        ? `-${formatNumber(Math.abs(settled))}`
-                        : '0'}
-                  </div>
-                  <div
-                    className="text-xs"
-                    style={{ color: 'var(--color-text-muted)' }}
-                  >
-                    {formatPoint(pt)} pt
-                  </div>
+                <div className="text-right tabular-nums shrink-0">
+                  {settled !== null ? (
+                    <>
+                      <div
+                        className="text-base font-bold"
+                        style={{
+                          color:
+                            settled > 0n
+                              ? 'var(--color-positive)'
+                              : settled < 0n
+                                ? 'var(--color-negative)'
+                                : 'var(--color-text-secondary)',
+                        }}
+                      >
+                        {formatBigIntSigned(settled)}
+                      </div>
+                      <div
+                        className="text-xs"
+                        style={{ color: 'var(--color-text-muted)' }}
+                      >
+                        {formatPoint(pt)} pt
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div
+                        className="text-sm font-bold"
+                        style={{ color: 'var(--color-danger)' }}
+                      >
+                        計算不可
+                      </div>
+                      <div
+                        className="text-xs"
+                        style={{ color: 'var(--color-text-muted)' }}
+                      >
+                        {!isRateValid
+                          ? '精算係数が不正です'
+                          : '数値が安全範囲外または整数ではありません'}
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -102,7 +132,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
         </div>
 
         <div
-          className="px-5 py-3.5 border-t flex justify-end"
+          className="px-5 py-3.5 border-t flex justify-end shrink-0"
           style={{ borderColor: 'var(--color-border)' }}
         >
           <button type="button" className="btn btn-primary" onClick={onClose}>

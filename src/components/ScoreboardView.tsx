@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Calculator,
+  Check,
   Coins,
   Pencil,
   PlusCircle,
@@ -9,7 +10,10 @@ import {
   Save,
   StickyNote,
   Trash2,
+  UserPlus,
+  X,
 } from 'lucide-react';
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
 import { usePinchTableScale } from '../hooks/usePinchTableScale';
 import { GameDetail, Player, SessionDraft } from '../types/mahjong';
 import {
@@ -59,9 +63,26 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [confirmDeleteSessionOpen, setConfirmDeleteSessionOpen] =
     useState(false);
+  const [addPlayerModalOpen, setAddPlayerModalOpen] = useState(false);
+  const [selectedAddPlayerIds, setSelectedAddPlayerIds] = useState<string[]>(
+    []
+  );
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const inputGameBtnRef = useRef<HTMLButtonElement>(null);
+  const addPlayerBtnRef = useRef<HTMLButtonElement>(null);
+  const addPlayerDialogRef = useRef<HTMLDivElement>(null);
   const { tableScale, setTableScale, tableWrapRef } = usePinchTableScale();
+
+  useDialogFocusTrap(
+    addPlayerModalOpen,
+    addPlayerDialogRef,
+    () => {
+      setAddPlayerModalOpen(false);
+      setSelectedAddPlayerIds([]);
+    },
+    { fallbackFocusRef: addPlayerBtnRef }
+  );
 
   const isViewMode = draft.mode === 'view';
   const isEditMode = draft.mode === 'edit';
@@ -83,6 +104,41 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
         }
     );
   }, [draft.participant_ids, playerMap]);
+
+  // 過去データ編集モードで追加可能な有効対局者（#12 案B）
+  const addablePlayers: Player[] = useMemo(() => {
+    return players.filter(
+      (p) => p.is_active && !draft.participant_ids.includes(p.player_id)
+    );
+  }, [players, draft.participant_ids]);
+
+  const handleToggleAddPlayer = (playerId: string) => {
+    setSelectedAddPlayerIds((prev) =>
+      prev.includes(playerId)
+        ? prev.filter((id) => id !== playerId)
+        : [...prev, playerId]
+    );
+  };
+
+  const handleConfirmAddPlayers = () => {
+    if (selectedAddPlayerIds.length === 0) {
+      setAddPlayerModalOpen(false);
+      return;
+    }
+    const nextChips = { ...draft.chips };
+    selectedAddPlayerIds.forEach((id) => {
+      if (nextChips[id] === undefined) {
+        nextChips[id] = 0;
+      }
+    });
+    onUpdateDraft({
+      ...draft,
+      participant_ids: [...draft.participant_ids, ...selectedAddPlayerIds],
+      chips: nextChips,
+    });
+    setSelectedAddPlayerIds([]);
+    setAddPlayerModalOpen(false);
+  };
 
   const useTobi = draft.rules.use_tobi === 'true';
   const tobiBustedPt = getTobiBustedPoint(draft.rules);
@@ -615,6 +671,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
           <>
             <div className="flex flex-wrap items-center gap-2">
               <button
+                ref={inputGameBtnRef}
                 type="button"
                 className="btn btn-primary"
                 onClick={handleOpenNewGame}
@@ -666,6 +723,22 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
                 <StickyNote size={18} />
                 <span>メモ</span>
               </button>
+
+              {isEditMode && addablePlayers.length > 0 && (
+                <button
+                  ref={addPlayerBtnRef}
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={saving}
+                  onClick={() => {
+                    setSelectedAddPlayerIds([]);
+                    setAddPlayerModalOpen(true);
+                  }}
+                >
+                  <UserPlus size={18} />
+                  <span>参加者を追加</span>
+                </button>
+              )}
             </div>
 
             <button
@@ -704,6 +777,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
           }
           onSave={handleSaveGame}
           onDelete={editingGameIdx !== null ? handleDeleteGame : undefined}
+          fallbackFocusRef={inputGameBtnRef}
           onClose={() => {
             setGameModalOpen(false);
             setEditingGameIdx(null);
@@ -790,6 +864,102 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
           if (!saving) setConfirmDeleteSessionOpen(false);
         }}
       />
+
+      {addPlayerModalOpen && (
+        <div
+          ref={addPlayerDialogRef}
+          tabIndex={-1}
+          className="fixed inset-0 z-40 flex items-center justify-center p-4"
+          style={{ backgroundColor: 'rgba(26, 27, 25, 0.5)' }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="add-player-modal-title"
+        >
+          <div className="surface-card w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden shadow-2xl">
+            <div
+              className="px-5 py-3.5 border-b flex items-center justify-between gap-3 shrink-0"
+              style={{ borderColor: 'var(--color-border)' }}
+            >
+              <h3 id="add-player-modal-title" className="text-lg font-bold">
+                参加者を追加
+              </h3>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                aria-label="閉じる"
+                onClick={() => {
+                  setAddPlayerModalOpen(false);
+                  setSelectedAddPlayerIds([]);
+                }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 flex flex-col gap-3">
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: 'var(--color-text-secondary)' }}
+              >
+                登録済みの有効な対局者をこの対局の編集画面に追加します。追加した対局者が0戦・チップ0枚のまま保存された場合は記録対象外となります。
+              </p>
+              <div className="flex flex-col gap-2">
+                {addablePlayers.map((p) => {
+                  const selected = selectedAddPlayerIds.includes(p.player_id);
+                  return (
+                    <button
+                      key={p.player_id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => handleToggleAddPlayer(p.player_id)}
+                      className="px-3.5 py-2.5 rounded-xl border text-left text-sm font-semibold flex items-center justify-between gap-2 cursor-pointer"
+                      style={{
+                        minHeight: '44px',
+                        backgroundColor: selected
+                          ? 'var(--color-accent-soft)'
+                          : 'var(--color-surface)',
+                        borderColor: selected
+                          ? 'var(--color-accent)'
+                          : 'var(--color-border-strong)',
+                        color: selected
+                          ? 'var(--color-accent)'
+                          : 'var(--color-text)',
+                      }}
+                    >
+                      <span className="truncate">{p.name}</span>
+                      {selected && <Check size={16} />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div
+              className="px-5 py-3.5 border-t flex items-center justify-end gap-2.5 shrink-0"
+              style={{ borderColor: 'var(--color-border)' }}
+            >
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setAddPlayerModalOpen(false);
+                  setSelectedAddPlayerIds([]);
+                }}
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={selectedAddPlayerIds.length === 0}
+                onClick={handleConfirmAddPlayers}
+              >
+                追加する（{selectedAddPlayerIds.length}名）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmModal
         open={Boolean(noticeMessage)}

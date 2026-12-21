@@ -27,10 +27,18 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   });
 }
 
+export interface DialogFocusTrapOptions {
+  /** 開いたときに最初にフォーカスを移す要素 */
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  /** 閉じたときに元の起点要素が DOM から消えていた場合の復帰先 */
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+}
+
 export function useDialogFocusTrap(
   open: boolean,
   containerRef: RefObject<HTMLElement | null>,
-  onEscape?: () => void
+  onEscape?: () => void,
+  options?: DialogFocusTrapOptions
 ): void {
   const dialogIdRef = useRef<symbol | null>(null);
   if (!dialogIdRef.current) {
@@ -38,6 +46,12 @@ export function useDialogFocusTrap(
   }
   const onEscapeRef = useRef(onEscape);
   onEscapeRef.current = onEscape;
+
+  const initialFocusRefHolder = useRef(options?.initialFocusRef);
+  initialFocusRefHolder.current = options?.initialFocusRef;
+
+  const fallbackFocusRefHolder = useRef(options?.fallbackFocusRef);
+  fallbackFocusRefHolder.current = options?.fallbackFocusRef;
 
   const previousActiveRef = useRef<HTMLElement | null>(null);
 
@@ -60,6 +74,11 @@ export function useDialogFocusTrap(
         document.activeElement instanceof Node &&
         container.contains(document.activeElement)
       ) {
+        return;
+      }
+      const preferred = initialFocusRefHolder.current?.current;
+      if (preferred && container.contains(preferred) && !preferred.hasAttribute('disabled')) {
+        preferred.focus({ preventScroll: true });
         return;
       }
       const focusables = getFocusableElements(container);
@@ -137,9 +156,18 @@ export function useDialogFocusTrap(
 
       const prev = previousActiveRef.current;
       previousActiveRef.current = null;
-      if (prev && prev.isConnected) {
-        prev.focus({ preventScroll: true });
-      }
+      const fallbackRef = fallbackFocusRefHolder.current;
+
+      window.requestAnimationFrame(() => {
+        if (prev && prev.isConnected && !prev.hasAttribute('disabled')) {
+          prev.focus({ preventScroll: true });
+          return;
+        }
+        const fallback = fallbackRef?.current;
+        if (fallback && fallback.isConnected && !fallback.hasAttribute('disabled')) {
+          fallback.focus({ preventScroll: true });
+        }
+      });
     };
   }, [open, containerRef]);
 }

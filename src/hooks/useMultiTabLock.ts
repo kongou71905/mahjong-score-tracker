@@ -4,6 +4,8 @@ import { APP_CONFIG } from '../config/appConfig';
 const LS_ACTIVE_TAB_LOCK = 'mj_active_tab_lock';
 const CHANNEL_NAME = 'mj_mahjong_tab_lock';
 
+export type TabLockState = 'checking' | 'active' | 'locked';
+
 interface LockRecord {
   tabId: string;
   updatedAt: number;
@@ -55,21 +57,44 @@ function isOtherLockActive(record: LockRecord | null, myTabId: string): boolean 
 
 /**
  * 同一ブラウザ内の複数タブ同時起動を検知・排他するフック。
- * BroadcastChannel + localStorage ハートビート（2秒間隔 / 6秒で失効判定）を使用。
+ * - 状態は checking / active / locked の3値（active 確定前は起動処理・通信・保存を行わない）
+ * - 待機タブの自動復帰は行わず、明示的な takeOver() 操作時のみ操作権を取得する
  */
 export function useMultiTabLock(): {
+  lockState: TabLockState;
   isLocked: boolean;
+  ownerEpoch: number;
+  isOwnerActive: () => boolean;
+  getOwnerEpoch: () => number;
   takeOver: () => void;
 } {
   const tabIdRef = useRef<string>(generateTabId());
   const channelRef = useRef<BroadcastChannel | null>(null);
-  const [isLocked, setIsLocked] = useState<boolean>(false);
+  const lockStateRef = useRef<TabLockState>('checking');
+  const ownerEpochRef = useRef<number>(0);
+
+  const [lockState, setLockState] = useState<TabLockState>('checking');
+  const [ownerEpoch, setOwnerEpoch] = useState<number>(0);
+
+  const transitionToLocked = useCallback(() => {
+    if (lockStateRef.current === 'locked') return;
+    lockStateRef.current = 'locked';
+    ownerEpochRef.current += 1;
+    setLockState('locked');
+    setOwnerEpoch(ownerEpochRef.current);
+  }, []);
 
   const claimLock = useCallback((notifyTakeover: boolean) => {
     const now = Date.now();
     const myTabId = tabIdRef.current;
     writeLockRecord({ tabId: myTabId, updatedAt: now });
-    setIsLocked(false);
+    const wasActive = lockStateRef.current === 'active';
+    lockStateRef.current = 'active';
+    if (!wasActive || notifyTakeover) {
+      ownerEpochRef.current += 1;
+      setOwnerEpoch(ownerEpochRef.current);
+    }
+    setLockState('active');
     try {
       channelRef.current?.postMessage({
         type: notifyTakeover ? 'takeover' : 'heartbeat',
@@ -85,16 +110,21 @@ export function useMultiTabLock(): {
     claimLock(true);
   }, [claimLock]);
 
+  const isOwnerActive = useCallback(() => {
+    if (lockStateRef.current !== 'active') return false;
+    const rec = readLockRecord();
+    return !isOtherLockActive(rec, tabIdRef.current);
+  }, []);
+
+  const getOwnerEpoch = useCallback(() => ownerEpochRef.current, []);
+
   useEffect(() => {
     const myTabId = tabIdRef.current;
-    let locked = false;
 
     const existing = readLockRecord();
     if (isOtherLockActive(existing, myTabId)) {
-      locked = true;
-      setIsLocked(true);
+      transitionToLocked();
     } else {
-      locked = false;
       claimLock(false);
     }
 
@@ -109,26 +139,16 @@ export function useMultiTabLock(): {
             return;
           }
           if (msg.type === 'takeover') {
-            locked = true;
-            setIsLocked(true);
+            transitionToLocked();
           } else if (msg.type === 'heartbeat') {
-            if (!locked) {
-              // 既にこちらがアクティブなら既存レコードを確認して新しい方・先行側を尊重
+            if (lockStateRef.current === 'active') {
               const rec = readLockRecord();
               if (rec && rec.tabId === msg.tabId) {
-                locked = true;
-                setIsLocked(true);
+                transitionToLocked();
               }
             }
-          } else if (msg.type === 'release') {
-            const rec = readLockRecord();
-            if (!rec || rec.tabId === msg.tabId || !isOtherLockActive(rec, myTabId)) {
-              // 自動奪取は行わず、次回ハートビートまたは操作時に委ねる
-              setIsLocked(false);
-              locked = false;
-              claimLock(false);
-            }
           }
+          // release では自動復帰せず、ユーザーの明示的な引き継ぎ操作を待つ
         };
       } catch {
         channelRef.current = null;
@@ -136,32 +156,33 @@ export function useMultiTabLock(): {
     }
 
     const heartbeatTimer = window.setInterval(() => {
+      if (lockStateRef.current !== 'active') {
+        // 待機中（locked / checking）は自動復帰しない
+        return;
+      }
       const rec = readLockRecord();
-      if (locked) {
-        if (!isOtherLockActive(rec, myTabId)) {
-          // 別タブが閉じられてロック失効 → 自動的に復帰
-          locked = false;
-          claimLock(false);
-        }
-        return;
-      }
       if (isOtherLockActive(rec, myTabId)) {
-        locked = true;
-        setIsLocked(true);
+        transitionToLocked();
         return;
       }
-      claimLock(false);
+      writeLockRecord({ tabId: myTabId, updatedAt: Date.now() });
+      try {
+        channelRef.current?.postMessage({
+          type: 'heartbeat',
+          tabId: myTabId,
+          updatedAt: Date.now(),
+        } satisfies LockMessage);
+      } catch {
+        // Ignore closed channel
+      }
     }, APP_CONFIG.tabLockHeartbeatMs);
 
     const onStorage = (event: StorageEvent) => {
       if (event.key !== LS_ACTIVE_TAB_LOCK) return;
+      if (lockStateRef.current !== 'active') return;
       const rec = readLockRecord();
       if (isOtherLockActive(rec, myTabId)) {
-        locked = true;
-        setIsLocked(true);
-      } else if (!rec && locked) {
-        locked = false;
-        claimLock(false);
+        transitionToLocked();
       }
     };
 
@@ -201,7 +222,14 @@ export function useMultiTabLock(): {
       }
       channelRef.current = null;
     };
-  }, [claimLock]);
+  }, [claimLock, transitionToLocked]);
 
-  return { isLocked, takeOver };
+  return {
+    lockState,
+    isLocked: lockState === 'locked',
+    ownerEpoch,
+    isOwnerActive,
+    getOwnerEpoch,
+    takeOver,
+  };
 }

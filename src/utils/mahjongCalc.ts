@@ -330,7 +330,14 @@ export function getYakitoriPoints(yakitoriCount: number): {
 export function parseSettingsRowsToRuleConfig(rows: SettingRow[]): RuleConfig {
   const map: Partial<Record<keyof RuleConfig, string>> = {};
   for (const row of rows) {
-    if (row.setting_key in DEFAULT_RULE_CONFIG) {
+    if (
+      typeof row !== 'object' ||
+      row === null ||
+      typeof row.setting_key !== 'string'
+    ) {
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(DEFAULT_RULE_CONFIG, row.setting_key)) {
       map[row.setting_key as keyof RuleConfig] = String(row.setting_value ?? '').trim();
     }
   }

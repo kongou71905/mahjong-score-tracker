@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Calculator, Check, Delete, Trash2, X } from 'lucide-react';
 import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
 import {
@@ -32,6 +32,7 @@ interface GameScoreModalProps {
   onSave: (details: GameDetail[]) => void;
   onDelete?: () => void;
   onClose: () => void;
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
 }
 
 interface SeatState {
@@ -72,6 +73,7 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
   onSave,
   onDelete,
   onClose,
+  fallbackFocusRef,
 }) => {
   const [seats, setSeats] = useState<SeatState[]>(() =>
     buildInitialSeats(participants, initialGame)
@@ -113,7 +115,23 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
   } | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocusTrap(open, dialogRef, onClose);
+  const titleHeadingRef = useRef<HTMLHeadingElement>(null);
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
+  const isPreviewMode = Boolean(confirmPreviewDetails);
+  const prevPreviewModeRef = useRef<boolean>(isPreviewMode);
+
+  useDialogFocusTrap(open, dialogRef, onClose, { fallbackFocusRef });
+
+  useEffect(() => {
+    if (prevPreviewModeRef.current === isPreviewMode) return;
+    prevPreviewModeRef.current = isPreviewMode;
+    if (scrollBodyRef.current) {
+      scrollBodyRef.current.scrollTop = 0;
+    }
+    requestAnimationFrame(() => {
+      titleHeadingRef.current?.focus();
+    });
+  }, [isPreviewMode]);
 
   const participantMap = useMemo(
     () => new Map(participants.map((p) => [p.player_id, p])),
@@ -387,7 +405,12 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
           }}
         >
           <div>
-            <h3 id="game-score-modal-title" className="text-lg font-bold">
+            <h3
+              ref={titleHeadingRef}
+              tabIndex={-1}
+              id="game-score-modal-title"
+              className="text-lg font-bold outline-none"
+            >
               {rules.game_type === 'hanchan' ? '半荘' : '東風'} 第{gameNumber}戦{' '}
               {confirmPreviewDetails
                 ? '入力内容の確認'
@@ -427,7 +450,10 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
+        <div
+          ref={scrollBodyRef}
+          className="flex-1 overflow-y-auto p-4 flex flex-col gap-4"
+        >
           {confirmPreviewDetails ? (
             <>
               {/* Summary Bar */}
@@ -819,6 +845,7 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
                     <button
                       key={p.player_id}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => handleToggleGameParticipant(p.player_id)}
                       className="px-3 py-2 rounded-lg border text-sm font-semibold flex items-center gap-1.5 cursor-pointer"
                       style={{
@@ -844,7 +871,11 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
           )}
 
           {/* 4 Seat Score Rows */}
-          <section className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <section
+            role="radiogroup"
+            aria-label="素点を入力する座席を選択"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+          >
             {seats.map((seat, idx) => {
               const isActive = idx === activeSeatIndex;
               const player = participantMap.get(seat.player_id);
@@ -916,6 +947,15 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
 
                   <button
                     type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    aria-label={`${seat.wind}家 ${player ? player.name : '未選択'} ${
+                      seat.scoreText === ''
+                        ? '未入力'
+                        : numericVal !== null
+                          ? `${formatNumber(numericVal)}点`
+                          : seat.scoreText
+                    }`}
                     onClick={() => setActiveSeatIndex(idx)}
                     className="px-3 py-2 rounded-lg border text-right tabular-nums font-bold text-base min-w-[110px] shrink-0 cursor-pointer"
                     style={{
@@ -1064,6 +1104,7 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
                   </div>
                 <button
                   type="button"
+                  aria-pressed={tobiEnabled}
                   onClick={() => {
                     const next = !tobiEnabled;
                     setTobiEnabled(next);
@@ -1098,13 +1139,19 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
                     >
                       飛ばした人（1名選択）
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div
+                      role="radiogroup"
+                      aria-label="飛ばした人（1名選択）"
+                      className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                    >
                       {activeSeatPlayers.map((p) => {
                         const selected = flyerId === p.player_id;
                         return (
                           <button
                             key={p.player_id}
                             type="button"
+                            role="radio"
+                            aria-checked={selected}
                             onClick={() => {
                               setFlyerId(p.player_id);
                               setBustedIds((prev) =>
@@ -1147,6 +1194,7 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
                           <button
                             key={p.player_id}
                             type="button"
+                            aria-pressed={selected}
                             disabled={isFlyer}
                             onClick={() =>
                               setBustedIds((prev) =>
@@ -1198,6 +1246,7 @@ export const GameScoreModal: React.FC<GameScoreModalProps> = ({
                     <button
                       key={p.player_id}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() =>
                         setYakitoriIds((prev) =>
                           prev.includes(p.player_id)

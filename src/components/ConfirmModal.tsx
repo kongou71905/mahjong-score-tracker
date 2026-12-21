@@ -9,6 +9,9 @@ interface ConfirmModalProps {
   cancelLabel?: string;
   confirmTone?: 'primary' | 'danger';
   showCancel?: boolean;
+  initialFocus?: 'cancel' | 'confirm';
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
+  busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -21,12 +24,28 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   cancelLabel = 'キャンセル',
   confirmTone = 'primary',
   showCancel = true,
+  initialFocus = 'cancel',
+  fallbackFocusRef,
+  busy = false,
   onConfirm,
   onCancel,
 }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const confirmBtnRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
-  useDialogFocusTrap(open, dialogRef, onCancel);
+  useDialogFocusTrap(
+    open,
+    dialogRef,
+    () => {
+      if (!busy) onCancel();
+    },
+    {
+      initialFocusRef:
+        showCancel && initialFocus === 'cancel' ? cancelBtnRef : confirmBtnRef,
+      fallbackFocusRef,
+    }
+  );
 
   if (!open) return null;
 
@@ -56,13 +75,21 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         </p>
         <div className="mt-6 flex items-center justify-end gap-3">
           {showCancel && (
-            <button type="button" className="btn btn-secondary" onClick={onCancel}>
+            <button
+              ref={cancelBtnRef}
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={onCancel}
+            >
               {cancelLabel}
             </button>
           )}
           <button
+            ref={confirmBtnRef}
             type="button"
             className={confirmTone === 'danger' ? 'btn btn-danger' : 'btn btn-primary'}
+            disabled={busy}
             onClick={onConfirm}
           >
             {confirmLabel}

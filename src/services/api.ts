@@ -129,15 +129,23 @@ export interface PersistedDraftEnvelope {
   draft: SessionDraft;
 }
 
+export type DraftStorageInspection =
+  | { status: 'empty' }
+  | { status: 'ok'; envelope: PersistedDraftEnvelope }
+  | { status: 'unsupported_newer'; version: number; message: string }
+  | { status: 'corrupted'; message: string; storageError?: boolean };
+
 export interface RestoreDraftResult {
   draft: SessionDraft | null;
   error?: string;
+  unsupportedNewer?: boolean;
 }
 
 export interface SaveDraftResult {
   draft: SessionDraft;
   saved: boolean;
   error?: string;
+  unsupportedNewer?: boolean;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -390,35 +398,111 @@ export function clearWritePasscode(): void {
   }
 }
 
-/**
- * mj_draft_new の生エンベロープを取得する。
- * 破損や旧バージョン形式は破棄し、null を返す。
- */
-export function getRawNewDraftEnvelope(): PersistedDraftEnvelope | null {
+export function clearWritePasscodeIfMatches(
+  gasUrl: string,
+  passcode: string
+): boolean {
+  const normalizedUrl = gasUrl.trim();
+  if (!normalizedUrl || !passcode) return false;
   try {
-    const raw = localStorage.getItem(LS_DRAFT_NEW);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    const envelope = validatePersistedEnvelope(parsed);
-    if (!envelope) {
-      const isUnknownNewerVersion =
-        isPlainObject(parsed) &&
-        typeof parsed.version === 'number' &&
-        parsed.version > 3;
-      if (!isUnknownNewerVersion) {
-        localStorage.removeItem(LS_DRAFT_NEW);
-      }
-      return null;
+    const raw = localStorage.getItem(LS_WRITE_PASSCODE);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Partial<StoredPasscodePayload>;
+    if (
+      isPlainObject(parsed) &&
+      typeof parsed.gas_url === 'string' &&
+      parsed.gas_url.trim() === normalizedUrl &&
+      typeof parsed.passcode === 'string' &&
+      parsed.passcode === passcode
+    ) {
+      localStorage.removeItem(LS_WRITE_PASSCODE);
+      return true;
     }
-    return envelope;
+    return false;
   } catch {
+    return false;
+  }
+}
+
+const UNSUPPORTED_NEWER_DRAFT_MESSAGE =
+  '新しいバージョンのアプリで保存された下書きがあるため、上書き・復元を行いませんでした。ページを再読み込みしてください。';
+
+/**
+ * mj_draft_new を副作用（削除）なしで検査し、4つの状態を返す。
+ */
+export function inspectNewDraftStorage(): DraftStorageInspection {
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(LS_DRAFT_NEW);
+  } catch {
+    return {
+      status: 'corrupted',
+      storageError: true,
+      message:
+        '未確定の対局データ（下書き）の読み込み中にストレージアクセスエラーが発生しました。',
+    };
+  }
+  if (!raw) {
+    return { status: 'empty' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {
+      status: 'corrupted',
+      message:
+        '保存されていた未確定の対局データ（下書き）が破損していたため破棄しました。',
+    };
+  }
+
+  const envelope = validatePersistedEnvelope(parsed);
+  if (envelope) {
+    return { status: 'ok', envelope };
+  }
+
+  if (
+    isPlainObject(parsed) &&
+    typeof parsed.version === 'number' &&
+    Number.isFinite(parsed.version) &&
+    parsed.version > 3
+  ) {
+    return {
+      status: 'unsupported_newer',
+      version: parsed.version,
+      message: UNSUPPORTED_NEWER_DRAFT_MESSAGE,
+    };
+  }
+
+  return {
+    status: 'corrupted',
+    message: '保存されていた下書きの形式が不正だったため破棄しました。',
+  };
+}
+
+/**
+ * 破損・旧形式の下書きのみ削除する（unsupported_newer / ok / empty / storageError は削除しない）。
+ */
+export function clearCorruptedNewDraft(): boolean {
+  const insp = inspectNewDraftStorage();
+  if (insp.status === 'corrupted' && !insp.storageError) {
     try {
       localStorage.removeItem(LS_DRAFT_NEW);
+      return true;
     } catch {
-      // Ignore cleanup errors
+      return false;
     }
-    return null;
   }
+  return false;
+}
+
+/**
+ * mj_draft_new の正常な生エンベロープを読み取り専用で取得する（削除は行わない）。
+ */
+export function getRawNewDraftEnvelope(): PersistedDraftEnvelope | null {
+  const insp = inspectNewDraftStorage();
+  return insp.status === 'ok' ? insp.envelope : null;
 }
 
 export function hasAnyNewSessionDraft(): boolean {
@@ -431,62 +515,25 @@ export function getNewSessionDraft(gasUrl: string): RestoreDraftResult {
     return { draft: null };
   }
 
-  let raw: string | null = null;
-  try {
-    raw = localStorage.getItem(LS_DRAFT_NEW);
-  } catch {
-    return {
-      draft: null,
-      error:
-        '未確定の対局データ（下書き）の読み込み中にストレージアクセスエラーが発生しました。',
-    };
+  const insp = inspectNewDraftStorage();
+  if (insp.status === 'empty') {
+    return { draft: null };
   }
-  if (!raw) {
+  if (insp.status === 'unsupported_newer') {
+    return { draft: null, error: insp.message, unsupportedNewer: true };
+  }
+  if (insp.status === 'corrupted') {
+    if (!insp.storageError) {
+      clearCorruptedNewDraft();
+    }
+    return { draft: null, error: insp.message };
+  }
+
+  if (insp.envelope.gas_url !== normalizedUrl) {
     return { draft: null };
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    try {
-      localStorage.removeItem(LS_DRAFT_NEW);
-    } catch {
-      // Ignore cleanup errors
-    }
-    return {
-      draft: null,
-      error:
-        '保存されていた未確定の対局データ（下書き）が破損していたため破棄しました。',
-    };
-  }
-
-  const envelope = validatePersistedEnvelope(parsed);
-  if (!envelope) {
-    const isUnknownNewerVersion =
-      isPlainObject(parsed) &&
-      typeof parsed.version === 'number' &&
-      parsed.version > 3;
-    if (!isUnknownNewerVersion) {
-      try {
-        localStorage.removeItem(LS_DRAFT_NEW);
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
-    return {
-      draft: null,
-      error: isUnknownNewerVersion
-        ? '新しいバージョンのアプリで保存された下書きがあるため復元しませんでした。ページを再読み込みしてください。'
-        : '保存されていた下書きの形式が不正だったため破棄しました。',
-    };
-  }
-
-  if (envelope.gas_url !== normalizedUrl) {
-    return { draft: null };
-  }
-
-  return { draft: envelope.draft };
+  return { draft: insp.envelope.draft };
 }
 
 export function saveNewSessionDraft(
@@ -498,16 +545,45 @@ export function saveNewSessionDraft(
     return { draft: { ...draft }, saved: false };
   }
 
-  const existing = getRawNewDraftEnvelope();
-  let nextRevision = (draft.draft_revision ?? 0) + 1;
-  if (
-    existing &&
-    existing.gas_url === normalizedUrl &&
-    existing.session_id === draft.session_id &&
-    existing.draft_revision >= nextRevision
-  ) {
-    nextRevision = existing.draft_revision + 1;
+  const insp = inspectNewDraftStorage();
+  if (insp.status === 'unsupported_newer') {
+    return {
+      draft: { ...draft },
+      saved: false,
+      error: insp.message,
+      unsupportedNewer: true,
+    };
   }
+
+  if (insp.status === 'ok') {
+    const existing = insp.envelope;
+    if (existing.gas_url !== normalizedUrl) {
+      return {
+        draft: { ...draft },
+        saved: false,
+        error:
+          '別の接続先の下書きが保存されているため一時保存を中止しました。ページを再読み込みして確認してください。',
+      };
+    }
+    if (existing.session_id !== draft.session_id) {
+      return {
+        draft: { ...draft },
+        saved: false,
+        error:
+          '別の対局の下書きが既に保存されているため一時保存を中止しました。ページを再読み込みして確認してください。',
+      };
+    }
+    if (existing.draft_revision > (draft.draft_revision ?? 0)) {
+      return {
+        draft: { ...draft },
+        saved: false,
+        error:
+          'より新しい下書きが保存されているため一時保存を中止しました。ページを再読み込みして確認してください。',
+      };
+    }
+  }
+
+  const nextRevision = (draft.draft_revision ?? 0) + 1;
 
   const nextDraft: SessionDraft = {
     ...draft,
@@ -542,6 +618,32 @@ export function clearNewSessionDraft(): void {
     localStorage.removeItem(LS_DRAFT_NEW);
   } catch {
     // Ignore cleanup errors
+  }
+}
+
+export function clearNewSessionDraftIfMatches(params: {
+  gasUrl: string;
+  sessionId: string;
+  draftRevision?: number;
+}): boolean {
+  const normalizedUrl = params.gasUrl.trim();
+  if (!normalizedUrl || !params.sessionId) return false;
+  const insp = inspectNewDraftStorage();
+  if (insp.status !== 'ok') return false;
+  const env = insp.envelope;
+  if (
+    env.gas_url !== normalizedUrl ||
+    env.session_id !== params.sessionId ||
+    (params.draftRevision !== undefined &&
+      env.draft_revision !== params.draftRevision)
+  ) {
+    return false;
+  }
+  try {
+    localStorage.removeItem(LS_DRAFT_NEW);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -845,7 +947,12 @@ export async function fetchInitialData(
 
   // Settings は GAS から生値が返るため、アプリ側で欠損・不正値をデフォルト値へフォールバック
   const rawSettings = Array.isArray(res.settings)
-    ? res.settings.filter((s) => s.setting_key !== 'write_passcode')
+    ? res.settings.filter(
+        (s) =>
+          isPlainObject(s) &&
+          typeof s.setting_key === 'string' &&
+          s.setting_key !== 'write_passcode'
+      )
     : [];
   const config = parseSettingsRowsToRuleConfig(rawSettings);
 

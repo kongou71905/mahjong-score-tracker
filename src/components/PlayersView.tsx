@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { Player } from '../types/mahjong';
 import {
@@ -26,6 +26,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<Player | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const errorBannerRef = useRef<HTMLDivElement>(null);
 
   const activePlayers = players.filter((p) => p.is_active);
   const deletedPlayers = players.filter((p) => !p.is_active);
@@ -94,7 +95,11 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
       ]);
       setDeleteTarget(null);
     } catch (err) {
+      setDeleteTarget(null);
       setError(err instanceof Error ? err.message : '削除に失敗しました。');
+      requestAnimationFrame(() => {
+        errorBannerRef.current?.focus();
+      });
     } finally {
       setBusy(false);
     }
@@ -154,7 +159,10 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
 
         {error && (
           <div
-            className="mt-4 rounded-xl border p-3 text-sm font-medium"
+            ref={errorBannerRef}
+            role="alert"
+            tabIndex={-1}
+            className="mt-4 rounded-xl border p-3 text-sm font-medium outline-none"
             style={{
               backgroundColor: 'var(--color-danger-soft)',
               borderColor: '#fecaca',
@@ -302,6 +310,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
         }
         confirmLabel="削除する"
         confirmTone="danger"
+        busy={busy}
         onConfirm={handleConfirmDelete}
         onCancel={() => setDeleteTarget(null)}
       />
