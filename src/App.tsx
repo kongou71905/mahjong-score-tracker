@@ -892,7 +892,8 @@ export default function App() {
       reqMode: StorageMode,
       reqUrl: string,
       errorContextText: string,
-      reqOwnerEpoch: number
+      reqOwnerEpoch: number,
+      syncFailureNotice?: string
     ) => {
       if (!isOwnerActive() || getOwnerEpoch() !== reqOwnerEpoch) return;
       const syncGen = ++fetchGenerationRef.current;
@@ -926,7 +927,8 @@ export default function App() {
           return;
         }
         setSyncNotice(
-          `${errorContextText}の保存は完了しましたが、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。`
+          syncFailureNotice ??
+            `${errorContextText}の保存は完了しましたが、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。`
         );
       }
     },
@@ -1000,7 +1002,13 @@ export default function App() {
 
         if (res.skipped) {
           // #21 案A: 下書き・画面を保持し、最新一覧を再取得したうえで2択確認ダイアログを表示
-          void refreshAfterWrite(reqMode, reqUrl, '対局データ', reqOwnerEpoch);
+          void refreshAfterWrite(
+            reqMode,
+            reqUrl,
+            '対局データ',
+            reqOwnerEpoch,
+            '同じ対局IDが保存済みのため今回の新規保存はスキップされましたが、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。'
+          );
           setSkippedDraftReason('skipped');
           setSkippedDraftPromptOpen(true);
           return;
@@ -1044,7 +1052,13 @@ export default function App() {
         err.code === 'SESSION_DELETED'
       ) {
         // #5 案5-C: 削除済みIDの再送時は下書き・画面を保持し、最新一覧を再取得して2択ダイアログを表示
-        void refreshAfterWrite(reqMode, reqUrl, '対局データ', reqOwnerEpoch);
+        void refreshAfterWrite(
+          reqMode,
+          reqUrl,
+          '対局データ',
+          reqOwnerEpoch,
+          'この対局はすでに削除されているため保存は行われませんでした。また、最新一覧の再取得に失敗しました。通信状況を確認して「再同期」を押してください。'
+        );
         setSkippedDraftReason('deleted');
         setSkippedDraftPromptOpen(true);
         return;
