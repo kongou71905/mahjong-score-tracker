@@ -99,8 +99,9 @@ export default function App() {
 
   // トップビュー「成績入力」押下時の下書き再開/破棄確認ダイアログ
   const [resumeDraftPromptOpen, setResumeDraftPromptOpen] = useState(false);
-  // saveSession skipped:true 時の2択確認ダイアログ（#21 案A）
+  // saveSession skipped:true または SESSION_DELETED 時の2択確認ダイアログ（#21 案A / #5 案5-C）
   const [skippedDraftPromptOpen, setSkippedDraftPromptOpen] = useState(false);
+  const [skippedDraftReason, setSkippedDraftReason] = useState<'skipped' | 'deleted'>('skipped');
 
   const resumeDialogRef = useRef<HTMLDivElement>(null);
   const resumeCancelBtnRef = useRef<HTMLButtonElement>(null);
@@ -423,6 +424,17 @@ export default function App() {
     if (lockState === 'active' && ownerEpoch > 0) {
       if (lastStartedEpochRef.current === ownerEpoch) return;
       lastStartedEpochRef.current = ownerEpoch;
+      if (activeTargetRef.current.mode === 'demo') {
+        cancelPendingReads();
+        ++connectionGenerationRef.current;
+        ++fetchGenerationRef.current;
+        ++loadRequestRef.current;
+        ++syncRequestRef.current;
+        setLoading(false);
+        setSyncing(false);
+        setWriteBusy(false);
+        return;
+      }
       setActiveDraft(null);
       setAlertDialog(null);
       setResumeDraftPromptOpen(false);
@@ -812,7 +824,7 @@ export default function App() {
     if (storageDraft && memoryDraft) {
       const storageRev = storageDraft.draft_revision ?? 0;
       const memoryRev = memoryDraft.draft_revision ?? 0;
-      chosen = memoryRev > storageRev ? memoryDraft : storageDraft;
+      chosen = storageRev > memoryRev ? storageDraft : memoryDraft;
     } else {
       chosen = memoryDraft ?? storageDraft;
     }
@@ -989,6 +1001,7 @@ export default function App() {
         if (res.skipped) {
           // #21 案A: 下書き・画面を保持し、最新一覧を再取得したうえで2択確認ダイアログを表示
           void refreshAfterWrite(reqMode, reqUrl, '対局データ', reqOwnerEpoch);
+          setSkippedDraftReason('skipped');
           setSkippedDraftPromptOpen(true);
           return;
         }
@@ -1023,6 +1036,17 @@ export default function App() {
           err.message,
           { reqUrl, reqPasscode, reqOwnerEpoch }
         );
+        return;
+      }
+      if (
+        draft.mode === 'new' &&
+        err instanceof ApiError &&
+        err.code === 'SESSION_DELETED'
+      ) {
+        // #5 案5-C: 削除済みIDの再送時は下書き・画面を保持し、最新一覧を再取得して2択ダイアログを表示
+        void refreshAfterWrite(reqMode, reqUrl, '対局データ', reqOwnerEpoch);
+        setSkippedDraftReason('deleted');
+        setSkippedDraftPromptOpen(true);
         return;
       }
       throw err;
@@ -1662,13 +1686,17 @@ export default function App() {
             className="surface-card w-full max-w-md p-6 shadow-xl"
           >
             <h3 id="skipped-draft-title" className="text-lg font-bold">
-              この対局IDはすでに保存済みです
+              {skippedDraftReason === 'deleted'
+                ? 'この対局はすでに削除されています'
+                : 'この対局IDはすでに保存済みです'}
             </h3>
             <p
               className="mt-3 text-sm leading-relaxed"
               style={{ color: 'var(--color-text-secondary)' }}
             >
-              同じ対局IDがサーバーにすでに存在するため、今回の新規保存はスキップされました。サーバー側のデータと現在の下書きの内容が異なる可能性があるため、下書きを保持したまま確認するか、不要であれば破棄してください。
+              {skippedDraftReason === 'deleted'
+                ? '同じ対局IDはすでに別の端末または利用者によって削除されているため、再登録できません。不要であれば下書きを破棄してください。残して確認したい場合は「下書きを保持して閉じる」を選択してください。'
+                : '同じ対局IDがサーバーにすでに存在するため、今回の新規保存はスキップされました。サーバー側のデータと現在の下書きの内容が異なる可能性があるため、下書きを保持したまま確認するか、不要であれば破棄してください。'}
             </p>
             <div className="mt-6 flex flex-col sm:flex-row sm:justify-end gap-2.5">
               <button

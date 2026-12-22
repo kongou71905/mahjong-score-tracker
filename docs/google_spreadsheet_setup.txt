@@ -1,13 +1,15 @@
 ========================================================================
 麻雀成績管理アプリ：Googleスプレッドシート作成手順書
-ドキュメントバージョン: v2.0（対象アプリ / GAS: v3.0.0）
+ドキュメントバージョン: v2.1（対象アプリ / GAS: v4.0.0）
 ========================================================================
 
 [更新履歴]
+・v2.1 (2026-12-21) [Major]
+  `Sessions` シートへ19列目（S列：`is_deleted` 論理削除フラグ）を追加し、対象バージョンを v4.0.0 へ統一
 ・v2.0 (2026-12-19) [Major]
   5シート完全正規化構成（Sessions追加・Settings 13行化）および対象バージョン v3.0.0 統一
 
-本手順書は、麻雀成績管理アプリ（v3.0.0）のバックエンド（データベース）となる
+本手順書は、麻雀成績管理アプリ（v4.0.0）のバックエンド（データベース）となる
 Googleスプレッドシートを新規作成するための手順書です。
 別のパソコン上で以下の手順に沿って設定してください。
 
@@ -65,7 +67,7 @@ player_id	name	is_active	created_at
     メニュー「表示形式」＞「数字」＞「書式なしテキスト」に設定してください。
 
 
-■ 3-2.「Sessions」シート（A1〜R1：18列）
+■ 3-2.「Sessions」シート（A1〜S1：19列）
   A1: session_id
   B1: date
   C1: revision
@@ -84,9 +86,10 @@ player_id	name	is_active	created_at
   P1: chip_rate
   Q1: use_settlement
   R1: settlement_rate
+  S1: is_deleted
 
   【A1に貼り付け用（タブ区切り）】
-session_id	date	revision	memo	created_at	updated_at	game_type	starting_points	return_points	uma_pattern	use_tobi	tobi_busted_point	tobi_flyer_point	use_yakitori	use_chip	chip_rate	use_settlement	settlement_rate
+session_id	date	revision	memo	created_at	updated_at	game_type	starting_points	return_points	uma_pattern	use_tobi	tobi_busted_point	tobi_flyer_point	use_yakitori	use_chip	chip_rate	use_settlement	settlement_rate	is_deleted
 
   【推奨書式設定】
   ・A列（session_id）、B列（date）、D列（memo）、E列（created_at）、
@@ -94,6 +97,8 @@ session_id	date	revision	memo	created_at	updated_at	game_type	starting_points	re
     メニュー「表示形式」＞「数字」＞「書式なしテキスト」に設定してください。
     （日付の自動変換・タイムゾーンずれ、メモ先頭記号による数式誤動作、
       「10-20」の日付化を防ぐため重要です）
+  ・S列（is_deleted）はアプリ／GASが論理削除管理に使用します（新規作成時は FALSE）。
+    ※TRUE に更新された行は子データが削除済みのため、手動で FALSE / 空欄に戻さないでください。
 
 
 ■ 3-3.「DailyRecords」シート（A1〜F1：6列）
@@ -211,7 +216,7 @@ write_passcode		2026/12/19 00:00:00
 6. 次のステップ（GAS設定・テンプレート配布について）
 ------------------------------------------------------------------------
 スプレッドシートの作成が完了したら、同じスプレッドシートのメニュー
-「拡張機能」＞「Apps Script」からバックエンド用GASコード（v3.0.0）を貼り付け、
+「拡張機能」＞「Apps Script」からバックエンド用GASコード（v4.0.0）を貼り付け、
 「Google Sheets API」サービスを追加してウェブアプリとして公開します。
 詳細は `gas_deploy_and_template_guide.txt` をご参照ください。
 

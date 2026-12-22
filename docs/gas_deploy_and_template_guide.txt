@@ -1,14 +1,18 @@
 ========================================================================
 麻雀成績管理アプリ：GASデプロイ・テンプレート配布手順書
-ドキュメントバージョン: v2.0（対象アプリ / GAS: v3.0.0）
+ドキュメントバージョン: v2.1（対象アプリ / GAS: v4.0.0）
 ========================================================================
 
 [更新履歴]
+・v2.1 (2026-12-21) [Major]
+  `Sessions` 19列化（`is_deleted` 論理削除列追加）、削除済み `session_id` 再登録防止（`SESSION_DELETED`）、
+  削除時の `memo` クリア＆子2シート原子的削除、`saveSettings_` 行単位更新（`write_passcode` 非接触）、
+  `generateWritePasscode()` の書込瞬間限定 `ScriptLock`、対象バージョン `v4.0.0` 統一
 ・v2.0 (2026-12-19) [Major]
   5シート正規化・パスコード認証・バージョン管理ルール（v3.0.0統一／major一致）へ更新
 
 本手順書は、作成済みのGoogleスプレッドシート（5シート構成）に対して
-Google Apps Script（GAS v3.0.0）を設定・Webアプリとして公開（デプロイ）し、
+Google Apps Script（GAS v4.0.0）を設定・Webアプリとして公開（デプロイ）し、
 書き込み用パスコードの発行、アプリ接続、テンプレート配布を行うための手順書です。
 
 
@@ -37,7 +41,7 @@ Google Apps Script（GAS v3.0.0）を設定・Webアプリとして公開（デ�
     の間のコードをすべてコピーし、「コード.gs」に貼り付けます。
 
 ===== ここからコピー =====
-const API_VERSION = '3.0.0';
+const API_VERSION = '4.0.0';
 
 const SHEET_NAMES = {
   PLAYERS: 'Players',
@@ -46,6 +50,9 @@ const SHEET_NAMES = {
   GAME_DETAILS: 'GameDetails',
   SETTINGS: 'Settings',
 };
+
+const SESSIONS_COL_COUNT = 19;
+const SESSIONS_IS_DELETED_COL_INDEX = 18; // 0-based index（S列: is_deleted）
 
 const WRITE_PASSCODE_KEY = 'write_passcode';
 const WRITE_PASSCODE_REGEX = /^[A-Za-z0-9]{8,16}$/;
@@ -110,22 +117,47 @@ function generateWritePasscode() {
     newCode += chars.charAt(Math.floor(Math.random() * chars.length));
   }
 
-  const now = formatNow_(tz);
-  if (existingRow) {
-    const valCell = sheet.getRange(existingRow.rowNumber, 2);
-    valCell.setNumberFormat('@');
-    valCell.setValue(newCode);
-    const timeCell = sheet.getRange(existingRow.rowNumber, 3);
-    timeCell.setNumberFormat('@');
-    timeCell.setValue(now);
-  } else {
-    const targetRow = sheet.getLastRow() + 1;
-    sheet.getRange(targetRow, 1, 1, 3).setNumberFormat('@');
-    sheet.getRange(targetRow, 1, 1, 3).setValues([[WRITE_PASSCODE_KEY, newCode, now]]);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    try {
+      SpreadsheetApp.getUi().alert(
+        'パスコードを更新できませんでした',
+        '別の処理と重なったため、時間をおいて再度お試しください。',
+        SpreadsheetApp.getUi().ButtonSet.OK
+      );
+    } catch (e) {
+      Logger.log(
+        'ScriptLock の取得に失敗したためパスコード生成を中断しました。'
+      );
+    }
+    return;
   }
 
-  // 失敗カウント・ロック状態もリセット
-  resetPasscodeLock_();
+  try {
+    const freshRow = findSettingRow_(sheet, WRITE_PASSCODE_KEY);
+    const now = formatNow_(tz);
+    if (freshRow) {
+      const valCell = sheet.getRange(freshRow.rowNumber, 2);
+      valCell.setNumberFormat('@');
+      valCell.setValue(newCode);
+      const timeCell = sheet.getRange(freshRow.rowNumber, 3);
+      timeCell.setNumberFormat('@');
+      timeCell.setValue(now);
+    } else {
+      const targetRow = sheet.getLastRow() + 1;
+      sheet.getRange(targetRow, 1, 1, 3).setNumberFormat('@');
+      sheet.getRange(targetRow, 1, 1, 3).setValues([[WRITE_PASSCODE_KEY, newCode, now]]);
+    }
+
+    // 失敗カウント・ロック状態もリセット
+    resetPasscodeLock_();
+  } finally {
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
+  }
 
   try {
     SpreadsheetApp.getUi().alert(
@@ -191,7 +223,7 @@ function doPost(e) {
       if (action === 'updateSession') {
         throw apiError_(
           'VALIDATION_ERROR',
-          '旧バージョンのアプリからの更新は競合保護のため許可されていません。ページを再読み込みして最新版（v3.0.0）をご利用ください。'
+          '旧バージョンのアプリからの更新は競合保護のため許可されていません。ページを再読み込みして最新版（v4.0.0）をご利用ください。'
         );
       }
 
@@ -599,7 +631,11 @@ function getInitialData_(ss) {
     }));
 
   const sessions = getDataRows_(sessionsSheet)
-    .filter((r) => String(r[0] || '').trim() !== '')
+    .filter(
+      (r) =>
+        String(r[0] || '').trim() !== '' &&
+        !toBoolean_(r[SESSIONS_IS_DELETED_COL_INDEX])
+    )
     .map((r) => ({
       session_id: String(r[0]),
       date: formatDateCell_(r[1], tz),
@@ -684,26 +720,32 @@ function saveSettings_(ss, incomingSettings) {
   const existingRows = getDataRows_(sheet);
 
   const rowMap = {};
+  const rowIndexMap = {};
   const orderedKeys = [];
-  existingRows.forEach((r) => {
+  existingRows.forEach((r, idx) => {
     const key = String(r[0] || '').trim();
-    if (!key) return;
+    if (!key || key === WRITE_PASSCODE_KEY) return;
+    if (!Object.prototype.hasOwnProperty.call(rowMap, key)) {
+      orderedKeys.push(key);
+    }
     rowMap[key] = {
       setting_key: key,
       setting_value: String(r[1] === null || r[1] === undefined ? '' : r[1]),
       updated_at: formatDateTimeCell_(r[2], tz),
     };
-    orderedKeys.push(key);
+    rowIndexMap[key] = idx + 1; // 0-based row index in sheet（1行目はヘッダー）
   });
 
+  const dirtyKeys = {};
+  const dirtyOrder = [];
   (incomingSettings || []).forEach((item) => {
     const key = String(item.setting_key || '').trim();
     if (!key) return;
-    // write_passcode はアプリからの上書きを絶対禁止
+    // write_passcode はアプリからの上書き・書き戻しを絶対禁止
     if (key === WRITE_PASSCODE_KEY) {
       return;
     }
-    if (!rowMap[key]) {
+    if (!Object.prototype.hasOwnProperty.call(rowMap, key)) {
       orderedKeys.push(key);
     }
     rowMap[key] = {
@@ -715,20 +757,33 @@ function saveSettings_(ss, incomingSettings) {
       ),
       updated_at: now,
     };
+    if (!dirtyKeys[key]) {
+      dirtyKeys[key] = true;
+      dirtyOrder.push(key);
+    }
   });
 
-  const cellRows = orderedKeys.map((k) => [
-    cellText_(rowMap[k].setting_key),
-    cellText_(rowMap[k].setting_value),
-    cellText_(rowMap[k].updated_at),
-  ]);
-
-  const requests = buildReplaceRowsRequests_(sheet, cellRows, 3);
+  // write_passcode 行や無関係な手動行には一切触れず、対象キーのみ行単位で更新／末尾追記
+  const requests = [];
+  const rowsToAppend = [];
+  dirtyOrder.forEach((k) => {
+    const cellRow = [
+      cellText_(rowMap[k].setting_key),
+      cellText_(rowMap[k].setting_value),
+      cellText_(rowMap[k].updated_at),
+    ];
+    if (Object.prototype.hasOwnProperty.call(rowIndexMap, k)) {
+      requests.push(buildUpdateRowCellsRequest_(sheet, rowIndexMap[k], cellRow));
+    } else {
+      rowsToAppend.push(cellRow);
+    }
+  });
+  if (rowsToAppend.length > 0) {
+    requests.push(buildAppendCellsRequest_(sheet, rowsToAppend));
+  }
   executeSheetsBatchUpdate_(ss, requests);
 
-  return orderedKeys
-    .filter((k) => k !== WRITE_PASSCODE_KEY)
-    .map((k) => rowMap[k]);
+  return orderedKeys.map((k) => rowMap[k]);
 }
 
 function savePlayers_(ss, incomingPlayers) {
@@ -919,6 +974,17 @@ function buildDailyAndDetailAppendRequests_(
   return requests;
 }
 
+function ensureSessionsDeletedColumn_(sessionsSheet) {
+  const maxCols = sessionsSheet.getMaxColumns();
+  if (maxCols < SESSIONS_COL_COUNT) {
+    sessionsSheet.insertColumnsAfter(maxCols, SESSIONS_COL_COUNT - maxCols);
+  }
+  const headerCell = sessionsSheet.getRange(1, SESSIONS_COL_COUNT);
+  if (String(headerCell.getValue() || '').trim() === '') {
+    headerCell.setValue('is_deleted');
+  }
+}
+
 function saveSession_(ss, payload) {
   const tz = ss.getSpreadsheetTimeZone();
   const now = formatNow_(tz);
@@ -952,9 +1018,22 @@ function saveSession_(ss, payload) {
   const sessionsSheet = getSheetOrThrow_(ss, SHEET_NAMES.SESSIONS);
   const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
   const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
+  ensureSessionsDeletedColumn_(sessionsSheet);
 
-  // 重複送信時はスキップ
-  if (collectRowIndicesBySessionId_(sessionsSheet, sessionId).length > 0) {
+  // 重複送信（有効行はスキップ、論理削除済み行は再登録禁止で SESSION_DELETED エラー）
+  const existingIndices = collectRowIndicesBySessionId_(sessionsSheet, sessionId);
+  if (existingIndices.length > 0) {
+    const hasDeleted = existingIndices.some((rowIndex0) =>
+      toBoolean_(
+        sessionsSheet.getRange(rowIndex0 + 1, SESSIONS_COL_COUNT).getValue()
+      )
+    );
+    if (hasDeleted) {
+      throw apiError_(
+        'SESSION_DELETED',
+        'この対局データはすでに別の端末または利用者によって削除されているため、再登録できません。'
+      );
+    }
     return true;
   }
 
@@ -977,6 +1056,7 @@ function saveSession_(ss, payload) {
     cellNumber_(session.chip_rate),
     cellBool_(session.use_settlement),
     cellNumber_(session.settlement_rate),
+    cellBool_(false), // is_deleted
   ];
 
   const requests = [buildAppendCellsRequest_(sessionsSheet, [sessionRowCells])].concat(
@@ -993,7 +1073,7 @@ function saveSession_(ss, payload) {
 
 /**
  * 過去対局データの更新（B案：最小ペイロード）。
- * date / ルール12列 / created_at は変更せず既存値を保持し、
+ * date / ルール12列 / created_at / is_deleted は変更せず既存値を保持し、
  * Sessions の revision (+1)・updated_at・memo と子2シートを batchUpdate で原子的に更新する。
  */
 function updateSessionChecked_(ss, payload) {
@@ -1027,6 +1107,7 @@ function updateSessionChecked_(ss, payload) {
   const sessionsSheet = getSheetOrThrow_(ss, SHEET_NAMES.SESSIONS);
   const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
   const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
+  ensureSessionsDeletedColumn_(sessionsSheet);
 
   const sessionIndices = collectRowIndicesBySessionId_(sessionsSheet, sessionId);
   if (sessionIndices.length === 0) {
@@ -1038,8 +1119,14 @@ function updateSessionChecked_(ss, payload) {
 
   const rowIndex0 = sessionIndices[0];
   const existingRow = sessionsSheet
-    .getRange(rowIndex0 + 1, 1, 1, 18)
+    .getRange(rowIndex0 + 1, 1, 1, SESSIONS_COL_COUNT)
     .getValues()[0];
+  if (toBoolean_(existingRow[SESSIONS_IS_DELETED_COL_INDEX])) {
+    throw apiError_(
+      'NOT_FOUND',
+      '対象の対局データはすでに削除されているため更新できません。過去データ画面を再読込してください。'
+    );
+  }
   const currentRevision = Number(existingRow[2]) || 1;
 
   if (currentRevision !== expectedRevision) {
@@ -1069,6 +1156,7 @@ function updateSessionChecked_(ss, payload) {
     cellNumber_(existingRow[15]),
     cellBool_(toBoolean_(existingRow[16])),
     cellNumber_(existingRow[17]),
+    cellBool_(false), // is_deleted
   ];
 
   const dailyIndices = collectRowIndicesBySessionId_(dailySheet, sessionId);
@@ -1093,6 +1181,8 @@ function updateSessionChecked_(ss, payload) {
 }
 
 function deleteSession_(ss, sessionId) {
+  const tz = ss.getSpreadsheetTimeZone();
+  const now = formatNow_(tz);
   const target = String(sessionId || '').trim();
   if (!target) {
     throw apiError_('VALIDATION_ERROR', 'session_id が指定されていません。');
@@ -1100,15 +1190,56 @@ function deleteSession_(ss, sessionId) {
   const sessionsSheet = getSheetOrThrow_(ss, SHEET_NAMES.SESSIONS);
   const dailySheet = getSheetOrThrow_(ss, SHEET_NAMES.DAILY_RECORDS);
   const detailsSheet = getSheetOrThrow_(ss, SHEET_NAMES.GAME_DETAILS);
+  ensureSessionsDeletedColumn_(sessionsSheet);
 
   const sessionIndices = collectRowIndicesBySessionId_(sessionsSheet, target);
   const dailyIndices = collectRowIndicesBySessionId_(dailySheet, target);
   const detailIndices = collectRowIndicesBySessionId_(detailsSheet, target);
 
-  const requests = []
-    .concat(buildDeleteDimensionRequests_(sessionsSheet, sessionIndices))
-    .concat(buildDeleteDimensionRequests_(dailySheet, dailyIndices))
-    .concat(buildDeleteDimensionRequests_(detailsSheet, detailIndices));
+  // Sessions は論理削除（is_deleted=true, memo クリア）し、子2シートを同一 batchUpdate で物理削除する
+  const requests = [];
+  sessionIndices.forEach((rowIndex0) => {
+    const existingRow = sessionsSheet
+      .getRange(rowIndex0 + 1, 1, 1, SESSIONS_COL_COUNT)
+      .getValues()[0];
+    if (toBoolean_(existingRow[SESSIONS_IS_DELETED_COL_INDEX])) {
+      return; // すでに論理削除済みなら updated_at 等は変更しない
+    }
+    const nextRevision = (Number(existingRow[2]) || 1) + 1;
+    const deletedSessionRowCells = [
+      cellText_(existingRow[0]),
+      cellText_(formatDateCell_(existingRow[1], tz)),
+      cellNumber_(nextRevision),
+      cellText_(''), // 削除時に memo 本文をクリア
+      cellText_(formatDateTimeCell_(existingRow[4], tz)),
+      cellText_(now),
+      cellText_(existingRow[6]),
+      cellNumber_(existingRow[7]),
+      cellNumber_(existingRow[8]),
+      cellText_(existingRow[9]),
+      cellBool_(toBoolean_(existingRow[10])),
+      cellNumber_(existingRow[11]),
+      cellNumber_(existingRow[12]),
+      cellBool_(toBoolean_(existingRow[13])),
+      cellBool_(toBoolean_(existingRow[14])),
+      cellNumber_(existingRow[15]),
+      cellBool_(toBoolean_(existingRow[16])),
+      cellNumber_(existingRow[17]),
+      cellBool_(true), // is_deleted
+    ];
+    requests.push(
+      buildUpdateRowCellsRequest_(sessionsSheet, rowIndex0, deletedSessionRowCells)
+    );
+  });
+
+  requests.push.apply(
+    requests,
+    buildDeleteDimensionRequests_(dailySheet, dailyIndices)
+  );
+  requests.push.apply(
+    requests,
+    buildDeleteDimensionRequests_(detailsSheet, detailIndices)
+  );
 
   executeSheetsBatchUpdate_(ss, requests);
 }
@@ -1126,7 +1257,7 @@ function deleteSession_(ss, sessionId) {
 ------------------------------------------------------------------------
 3. 書き込み用パスコードの設定（オーナー専用）
 ------------------------------------------------------------------------
-v3.0.0 では、共有URL流出時の改ざん・削除を防ぐため、書き込み系APIに
+v4.0.0 では、共有URL流出時の改ざん・削除を防ぐため、書き込み系APIに
 パスコード認証（半角英数字のみ・8〜16文字）が必須です。
 
 ■ 方法A：スプレッドシート上のカスタムメニューから自動生成（推奨）
@@ -1154,7 +1285,7 @@ v3.0.0 では、共有URL流出時の改ざん・削除を防ぐため、書き�
     「ウェブアプリ」を選択します。
 
 (3) 各項目を以下のように設定します（★重要）。
-    ・説明　　　　　　　：v3.0.0 初回デプロイ（任意）
+    ・説明　　　　　　　：v4.0.0 デプロイ（任意）
     ・次のユーザーとして実行：自分
     ・アクセスできるユーザー：全員
       ※「全員（Googleアカウント保有者のみ）」や「自分のみ」にすると、
@@ -1176,7 +1307,7 @@ v3.0.0 では、共有URL流出時の改ざん・削除を防ぐため、書き�
 (1) 麻雀成績管理アプリを開き、「接続設定」画面に GAS WebアプリURL を貼り付けます。
 
 (2) 「接続テスト」ボタンを押し、
-    「接続テスト成功（APIバージョン: v3.0.0 / 書き込み用パスコード: 設定済み）」
+    「接続テスト成功（APIバージョン: v4.0.0 / 書き込み用パスコード: 設定済み）」
     が表示されることを確認します。
 
 (3) パスコード欄：
@@ -1214,8 +1345,13 @@ Apps Script 上で「コード.gs」を修正して保存しただけでは、
 ------------------------------------------------------------------------
 8. セキュリティ・運用上の注意点
 ------------------------------------------------------------------------
-・v3.0.0 では書き込み操作にパスコード認証が必須で、5回連続失敗で5分間
+・v4.0.0 では書き込み操作にパスコード認証が必須で、5回連続失敗で5分間
   ロックされます（CacheService）。
+・v4.0.0 では「Sessions」シートの S列（19列目）に論理削除フラグ
+  `is_deleted` を保持します（v3.0.0 の18列シートからの移行時は、初回書き込み時に
+  自動で19列目と見出し `is_deleted` を追加します）。
+  ※`is_deleted = TRUE` の行は子データ（DailyRecords / GameDetails）を削除済みのため、
+    スプレッドシート上で手動で `FALSE` / 空欄に戻さないでください。
 ・ただし、参照（getInitialData）はURLを知っている人であれば閲覧できるため、
   SNS・公開掲示板・公開リポジトリ等へ「/exec」URLや「?gasUrl=...」リンクを
   掲載しないでください。

@@ -26,6 +26,8 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<Player | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const isAnyBusy = busy || deleting;
   const errorBannerRef = useRef<HTMLDivElement>(null);
 
   const activePlayers = players.filter((p) => p.is_active);
@@ -33,6 +35,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAnyBusy) return;
     setError(null);
     const trimmed = newName.trim();
     const msg = validatePlayerName(trimmed, players);
@@ -55,7 +58,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingPlayer) return;
+    if (!editingPlayer || isAnyBusy) return;
     setError(null);
     const trimmed = editName.trim();
     const msg = validatePlayerName(trimmed, players, editingPlayer.player_id);
@@ -82,8 +85,8 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
-    setBusy(true);
+    if (!deleteTarget || isAnyBusy) return;
+    setDeleting(true);
     setError(null);
     try {
       await onSavePlayers([
@@ -101,7 +104,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
         errorBannerRef.current?.focus();
       });
     } finally {
-      setBusy(false);
+      setDeleting(false);
     }
   };
 
@@ -122,6 +125,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
           <button
             type="button"
             className="btn btn-secondary"
+            disabled={isAnyBusy}
             onClick={onBack}
           >
             戻る
@@ -135,6 +139,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
               className="input-field"
               placeholder="新しい対局者名（例: 田中）"
               value={newName}
+              disabled={isAnyBusy}
               onChange={(e) => {
                 setNewName(e.target.value);
                 setError(null);
@@ -150,7 +155,7 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
           <button
             type="submit"
             className="btn btn-primary sm:self-start"
-            disabled={busy || !newName.trim()}
+            disabled={isAnyBusy || !newName.trim()}
           >
             <Plus size={18} />
             <span>登録</span>
@@ -211,20 +216,21 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
                         type="text"
                         className="input-field flex-1 min-w-[160px]"
                         value={editName}
+                        disabled={isAnyBusy}
                         onChange={(e) => setEditName(e.target.value)}
                         autoFocus
                       />
                       <button
                         type="submit"
                         className="btn btn-primary"
-                        disabled={busy}
+                        disabled={isAnyBusy}
                       >
                         保存
                       </button>
                       <button
                         type="button"
                         className="btn btn-secondary"
-                        disabled={busy}
+                        disabled={isAnyBusy}
                         onClick={() => {
                           setEditingPlayer(null);
                           setEditName('');
@@ -252,7 +258,9 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
                           type="button"
                           className="btn btn-secondary btn-icon"
                           aria-label={`${player.name}を編集`}
+                          disabled={isAnyBusy}
                           onClick={() => {
+                            if (isAnyBusy) return;
                             setEditingPlayer(player);
                             setEditName(player.name);
                             setError(null);
@@ -264,7 +272,11 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
                           type="button"
                           className="btn btn-danger btn-icon"
                           aria-label={`${player.name}を削除`}
-                          onClick={() => setDeleteTarget(player)}
+                          disabled={isAnyBusy}
+                          onClick={() => {
+                            if (isAnyBusy) return;
+                            setDeleteTarget(player);
+                          }}
                         >
                           <Trash2 size={16} />
                         </button>
@@ -310,9 +322,11 @@ export const PlayersView: React.FC<PlayersViewProps> = ({
         }
         confirmLabel="削除する"
         confirmTone="danger"
-        busy={busy}
+        busy={deleting}
         onConfirm={handleConfirmDelete}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
       />
     </div>
   );

@@ -5,7 +5,7 @@
 export const APP_CONFIG = {
   /** クライアント要求GAS APIバージョン（package.json の version を単一管理元とする） */
   requiredApiVersion:
-    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.0.1',
+    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '4.0.0',
 
   /** 参照系APIタイムアウト（ミリ秒）：15秒 */
   apiTimeoutReadMs: 15_000,
